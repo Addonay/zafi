@@ -10,7 +10,7 @@
 # It never pushes.
 set -euo pipefail
 
-paths=(build.zig build.zig.zon src README.md LICENSE .gitignore)
+paths=(build.zig build.zig.zon src examples README.md LICENSE .gitignore)
 
 die() { echo "release: $*" >&2; exit 1; }
 
@@ -26,6 +26,7 @@ fi
 
 zig build test
 zig build test -Dserde=true
+zig build examples
 
 rev=$(git rev-parse --short HEAD)
 git switch -q main
@@ -34,7 +35,7 @@ trap 'git switch -q dev' EXIT
 git rm -rq --ignore-unmatch -- "${paths[@]}"
 git checkout dev -- "${paths[@]}"
 
-extra=$(git ls-files | grep -vE '^(build\.zig|build\.zig\.zon|README\.md|LICENSE|\.gitignore|src/.*)$' || true)
+extra=$(git ls-files | grep -vE '^(build\.zig|build\.zig\.zon|README\.md|LICENSE|\.gitignore|src/.*|examples/.*)$' || true)
 [ -z "$extra" ] || die "main tracks files outside the package: $extra"
 
 if git diff --cached --quiet; then

@@ -2,7 +2,7 @@
     // Default dependency name for this package (the module itself is called
     // `zafi`; see build.zig).
     .name = .zafi,
-    .version = "0.4.2",
+    .version = "0.5.0",
     // Generated for this standalone package; never reused from a parent.
     .dependencies = .{
         .serde = .{
@@ -23,6 +23,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "examples",
         "README.md",
         "LICENSE",
     },
