@@ -97,7 +97,14 @@ pub fn main() !void {
 
 Text and other content are measured by the host: pass a measure function to
 `compute_layout_with_measure` and attach per-node context with the tree's
-context APIs.
+context APIs. See `examples/` for full ports of every Taffy example (flexbox,
+grid holy grail, nested layouts, text/image measurement, custom `LayoutTree`
+implementations, and stateful text-layout integration), runnable via:
+
+```sh
+zig build examples                 # build and run all examples
+zig build example-grid_holy_grail  # run a single example
+```
 
 ### Using your own tree
 
@@ -219,6 +226,7 @@ The wire format matches Taffy's Rust `serde` output.
 ```sh
 zig build test                 # unit tests
 zig build test -Dserde=true    # plus JSON wire-format tests
+zig build examples             # build and run all examples
 ```
 
 ## License

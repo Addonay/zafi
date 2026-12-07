@@ -41,4 +41,35 @@ pub fn build(b: *std.Build) !void {
 
     const check_step = b.step("check", "Alias for `test`");
     check_step.dependOn(&run_mod_tests.step);
+
+    const examples = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "basic", .path = "examples/basic.zig" },
+        .{ .name = "flexbox_gap", .path = "examples/flexbox_gap.zig" },
+        .{ .name = "grid_holy_grail", .path = "examples/grid_holy_grail.zig" },
+        .{ .name = "nested", .path = "examples/nested.zig" },
+        .{ .name = "measure", .path = "examples/measure.zig" },
+        .{ .name = "custom_tree_vec", .path = "examples/custom_tree_vec.zig" },
+        .{ .name = "custom_tree_owned_partial", .path = "examples/custom_tree_owned_partial.zig" },
+        .{ .name = "custom_tree_owned_unsafe", .path = "examples/custom_tree_owned_unsafe.zig" },
+        .{ .name = "parley", .path = "examples/parley.zig" },
+    };
+
+    const examples_step = b.step("examples", "Build and run all examples");
+    for (examples) |example| {
+        const exe = b.addExecutable(.{
+            .name = example.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(example.path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zafi", .module = zafi_mod }},
+            }),
+        });
+        const run_exe = b.addRunArtifact(exe);
+        const step_name = b.fmt("example-{s}", .{example.name});
+        const step_desc = b.fmt("Run the `{s}` example", .{example.name});
+        const example_step = b.step(step_name, step_desc);
+        example_step.dependOn(&run_exe.step);
+        examples_step.dependOn(&run_exe.step);
+    }
 }
