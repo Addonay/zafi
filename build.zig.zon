@@ -2,23 +2,29 @@
     // Default dependency name for this package (the module itself is called
     // `zafi`; see build.zig).
     .name = .zafi,
-    .version = "0.5.0",
+    .version = "0.5.1",
     // Generated for this standalone package; never reused from a parent.
     .dependencies = .{
         .serde = .{
             .url = "git+https://github.com/OrlovEvgeny/serde.zig#b378c4c7392c0eead087000e455e3b108b4b590f",
             .hash = "serde-1.2.2-1DszTxNsGQB0pwXk4nyJcSPq0_Z2XLXrZY0ISwq5nARW",
+            .lazy = true,
+        },
+        .raylib_zig = .{
+            .url = "https://github.com/raylib-zig/raylib-zig/archive/devel.tar.gz",
+            .hash = "raylib_zig-6.0.0-KE8REDSmBQAbyUv_Fh71wgvhQSP2zsmVxtPRLzCgIXWK",
+            .lazy = true,
         },
     },
     .fingerprint = 0x6b1a2b2e365df182, // Changing this has security and trust implications.
     // Toolchain floor. `build.zig` and the sources track Zig 0.17 development
     // builds; this is the oldest revision the package is tested against.
     .minimum_zig_version = "0.17.0",
-    // One optional, lazy dependency: `serde` (OrlovEvgeny/serde.zig) provides
-    // Taffy-compatible JSON serialization behind `-Dserde=true`. Pinned by
-    // immutable commit and fetched only when the option is enabled, so the
-    // default build stays dependency-free. The Taffy source checkout under
-    // `.references/` is a verification reference, not a build input.
+    // Optional, lazy dependencies:
+    //   * `serde` (OrlovEvgeny/serde.zig) behind `-Dserde=true` for Taffy JSON
+    //   * `raylib_zig` behind `-Dgui=true` for the graphical dashboard example
+    // Neither is fetched unless its option is enabled, so the default build
+    // and downstream package consumers stay completely dependency-free.
     .paths = .{
         "build.zig",
         "build.zig.zon",
