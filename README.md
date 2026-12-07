@@ -14,7 +14,7 @@ tree type.
 
 | | |
 | --- | --- |
-| Layout behavior | Passes all 6,696 generated layout fixtures at Taffy v0.16.0 (`497de49c`) |
+| Layout behavior | Passes all 6,800 generated layout fixtures at Taffy v0.16.1 (`d0ab9cf7`) |
 | Zig | 0.17.0 or newer |
 | Dependencies | none (optional `serde.zig` for Taffy-compatible JSON) |
 | CSS value parsing | Same results as Taffy's `parse` feature on a 17,126-case differential corpus |

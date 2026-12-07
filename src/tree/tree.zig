@@ -2309,3 +2309,85 @@ test "percentage widths let replaced block children shrink below their intrinsic
         try std.testing.expectEqual(@as(f32, 4), (try t.layout_of(image)).size.width);
     }
 }
+
+test "taffy#1437: flex item widths are always definite for descendant percentage widths" {
+    const testing = std.testing;
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+
+    // Case 1: nested indefinite-width row flex container with min-width: 400px.
+    // Grown item (340px) has a 50%-width descendant, which must resolve to 170px.
+    const leaf1 = try t.new_leaf(.{ .display = .block, .size = .{ .width = .length(100), .height = .length(10) } });
+    const pct1 = try t.new_with_children(.{ .display = .block, .size = .{ .width = .percent(0.5), .height = .auto } }, &.{leaf1});
+    const grown = try t.new_with_children(.{ .display = .flex, .flex_grow = 1 }, &.{pct1});
+    const sibling = try t.new_leaf(.{ .size = .{ .width = .length(60), .height = .auto } });
+    const inner_row = try t.new_with_children(.{
+        .display = .flex,
+        .min_size = .{ .width = .length(400), .height = .auto() },
+    }, &.{ grown, sibling });
+    const outer1 = try t.new_with_children(.{ .display = .flex }, &.{inner_row});
+    try t.compute_layout(outer1, upstream_avail.max_content);
+    try testing.expectEqual(@as(f32, 340), (try t.layout_of(grown)).size.width);
+    try testing.expectEqual(@as(f32, 170), (try t.layout_of(pct1)).size.width);
+
+    // Case 2: non-stretched item in a column flex container under max-content width.
+    const leaf2 = try t.new_leaf(.{ .display = .block, .size = .{ .width = .length(100), .height = .length(10) } });
+    const pct2 = try t.new_with_children(.{ .display = .block, .size = .{ .width = .percent(0.5), .height = .auto } }, &.{leaf2});
+    const item2 = try t.new_with_children(.{ .display = .flex, .align_self = .START }, &.{pct2});
+    const col = try t.new_with_children(.{ .display = .flex, .flex_direction = .column }, &.{item2});
+    try t.compute_layout(col, upstream_avail.max_content);
+    try testing.expectEqual(@as(f32, 100), (try t.layout_of(item2)).size.width);
+    try testing.expectEqual(@as(f32, 50), (try t.layout_of(pct2)).size.width);
+}
+
+test "taffy#1438: grid item heights measured from content are indefinite" {
+    const testing = std.testing;
+    const cols = [_]style.grid.GridTemplateComponent{.{ .single = style.grid.TrackSizingFunction.from_length(200) }};
+
+    for ([_]TDim{ .fit_content, .min_content, .max_content }) |h| {
+        var t = Tree.init(testing.allocator);
+        defer t.deinit();
+        const inner = try t.new_leaf(.{ .display = .block, .size = .{ .width = .auto, .height = .length(100) } });
+        const pct = try t.new_with_children(.{ .display = .block, .size = .{ .width = .auto, .height = .percent(0.5) } }, &.{inner});
+        const item = try t.new_with_children(.{ .display = .block, .size = .{ .width = .auto, .height = h } }, &.{pct});
+        const root = try t.new_with_children(.{ .display = .grid, .grid_template_columns = &cols }, &.{item});
+        try t.compute_layout(root, upstream_avail.max_content);
+        try testing.expectEqual(@as(f32, 100), (try t.layout_of(item)).size.height);
+        try testing.expectEqual(@as(f32, 100), (try t.layout_of(pct)).size.height);
+    }
+}
+
+test "taffy#1439: abspos heights measured from content are indefinite" {
+    const testing = std.testing;
+
+    for ([_]TDim{ .fit_content, .min_content, .max_content }) |h| {
+        var t = Tree.init(testing.allocator);
+        defer t.deinit();
+        const inner = try t.new_leaf(.{ .display = .block, .size = .{ .width = .length(100), .height = .length(100) } });
+        const pct = try t.new_with_children(.{ .display = .block, .size = .{ .width = .auto, .height = .percent(0.5) } }, &.{inner});
+        const abs = try t.new_with_children(.{ .display = .block, .position = .absolute, .size = .{ .width = .auto, .height = h } }, &.{pct});
+        const root = try t.new_with_children(.{
+            .display = .block,
+            .position = .relative,
+            .size = .{ .width = .length(200), .height = .length(200) },
+        }, &.{abs});
+        try t.compute_layout(root, upstream_avail.max_content);
+        try testing.expectEqual(@as(f32, 100), (try t.layout_of(abs)).size.height);
+        try testing.expectEqual(@as(f32, 100), (try t.layout_of(pct)).size.height);
+    }
+}
+
+test "taffy#1440: row flex container ignores percentage heights against an indefinite cross size" {
+    const testing = std.testing;
+    const cols = [_]style.grid.GridTemplateComponent{.{ .single = style.grid.TrackSizingFunction.from_length(200) }};
+
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+    const inner = try t.new_leaf(.{ .display = .block, .size = .{ .width = .length(20), .height = .length(100) } });
+    const pct = try t.new_with_children(.{ .display = .block, .size = .{ .width = .auto, .height = .percent(0.5) } }, &.{inner});
+    const row_flex = try t.new_with_children(.{ .display = .flex, .size = .{ .width = .auto, .height = .fit_content } }, &.{pct});
+    const root = try t.new_with_children(.{ .display = .grid, .grid_template_columns = &cols }, &.{row_flex});
+    try t.compute_layout(root, upstream_avail.max_content);
+    try testing.expectEqual(@as(f32, 100), (try t.layout_of(row_flex)).size.height);
+    try testing.expectEqual(@as(f32, 100), (try t.layout_of(pct)).size.height);
+}
