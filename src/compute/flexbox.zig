@@ -211,14 +211,15 @@ pub const AlgoConstants = struct {
     /// it is indefinite for the purposes of resolving percentage sizes of items and collecting items
     /// into flex lines. See <https://www.w3.org/TR/css-flexbox-1/#definite-sizes>.
     known_main_size_is_definite: bool,
+    /// Whether the known cross size of the node (if any) is definite. This is `false` when a parent
+    /// imposes a cross size on this node that is derived from the node's own content, in which case
+    /// it is indefinite for the purposes of resolving percentage sizes of items.
+    known_cross_size_is_definite: bool,
     /// Whether the node has a known main size which is definite (as of the start of layout,
     /// before the main size is determined from the node's contents)
     has_definite_main_size: bool,
     /// Whether the node has a known cross size which is definite
     has_definite_cross_size: bool,
-    /// Whether the cross-axis space that non-stretched items are fit-content sized into is
-    /// definite (either the node's cross size is definite, or the cross-axis available space is).
-    cross_axis_available_space_is_definite: bool,
 
     /// The size of the virtual container containing the flex items.
     container_size: Size(f32),
@@ -353,12 +354,11 @@ fn compute_preliminary(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, in
     // Define some general constants we will need for the remainder of the algorithm.
     var constants = try compute_constants(
         Tree,
-tree_ref,
+        tree_ref,
         node_style,
         known_dimensions,
         inputs.known_dimensions_are_definite,
-        parent_size,
-        inputs.available_space);
+        parent_size);
 
     // A container with no children has no flex items or lines, so its size follows directly
     // from its own style and the available space.
@@ -782,8 +782,7 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
     node_style: anytype,
     known_dimensions: Size(?f32),
     known_dimensions_are_definite: Size(bool),
-    parent_size: Size(?f32),
-    available_space: Size(AvailableSpace)) !AlgoConstants {
+    parent_size: Size(?f32)) !AlgoConstants {
     _ = tree_ref;
     const dir = node_style.get(.flex_direction);
     const is_row = dir.is_row();
@@ -826,8 +825,8 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
     const node_inner_size = math.optional_size_maybe_sub(node_outer_size, to_optional_size(content_box_inset.sum_axes()));
     const known_main_size_is_definite = known_dimensions_are_definite.main(dir);
     const has_definite_main_size = known_main_size_is_definite and known_dimensions.main(dir) != null;
-    const has_definite_cross_size = known_dimensions_are_definite.cross(dir) and known_dimensions.cross(dir) != null;
-    const cross_axis_available_space_is_definite = has_definite_cross_size or available_space.cross(dir).is_definite();
+    const known_cross_size_is_definite = known_dimensions_are_definite.cross(dir);
+    const has_definite_cross_size = known_cross_size_is_definite and known_dimensions.cross(dir) != null;
     const gap = Size(f32){
         .width = node_style.get(.gap).width.resolve(node_inner_size.width orelse 0),
         .height = node_style.get(.gap).height.resolve(node_inner_size.height orelse 0),
@@ -862,9 +861,9 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
         .node_outer_size = node_outer_size,
         .node_inner_size = node_inner_size,
         .known_main_size_is_definite = known_main_size_is_definite,
+        .known_cross_size_is_definite = known_cross_size_is_definite,
         .has_definite_main_size = has_definite_main_size,
         .has_definite_cross_size = has_definite_cross_size,
-        .cross_axis_available_space_is_definite = cross_axis_available_space_is_definite,
         .container_size = container_size,
         .inner_container_size = inner_container_size,
     };
@@ -900,18 +899,15 @@ fn resolve_relative_inset(inset: Rect(?f32), constants: *const AlgoConstants) F3
 inline fn generate_anonymous_flex_items(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, constants: *const AlgoConstants, has_hidden_children: *bool) !std.ArrayList(FlexItem) {
     const TreeApi = LayoutTree(Tree);
     // Percentage sizes of items resolve against the container's inner size, but only if that size
-    // is definite. A known main size which is derived from the container's own content is treated
-    // as indefinite here.
-    // The same holds for the cross size (e.g. the content-sized height of an
-    // auto-height absolutely positioned container).
-    const main_resolution_size = if (constants.known_main_size_is_definite)
-        constants.node_inner_size
-    else
-        constants.node_inner_size.with_main(constants.dir, null);
-    const percent_resolution_size = if (constants.has_definite_cross_size)
-        main_resolution_size
-    else
-        main_resolution_size.with_cross(constants.dir, null);
+    // is definite. A known size which is derived from the container's own content is treated as
+    // indefinite here. (Only a height can be indefinite: a known width is always definite.)
+    var percent_resolution_size = constants.node_inner_size;
+    if (!constants.known_main_size_is_definite) {
+        percent_resolution_size.set_main(constants.dir, null);
+    }
+    if (!constants.known_cross_size_is_definite) {
+        percent_resolution_size.set_cross(constants.dir, null);
+    }
 
     const allocator = TreeApi.scratch_allocator(tree_ref);
     var items = std.ArrayList(FlexItem).empty;
@@ -1480,32 +1476,28 @@ fn collect_balanced_flex_lines(
 }
 
 /// Compute whether each of an item's known dimensions should be treated as definite when performing
-/// layout on the item. An item's post-flexing main size is only treated as definite if the container
-/// has a definite main size or the item's used flex basis is definite.
-/// See <https://www.w3.org/TR/css-flexbox-1/#definite-sizes>
+/// layout on the item.
+///
+/// An item's width is always definite: it is resolved before the item's contents are laid out, so
+/// percentage widths within the item always resolve against it.
+///
+/// An item's height is only definite if:
+///   - It is the main size, and the container has a definite main size or the item's used flex basis
+///     is definite. See <https://www.w3.org/TR/css-flexbox-1/#definite-sizes>
+///   - It is the cross size, and the item is stretched (it stretches to the flex line, whose size is
+///     known by the time the item's final layout is performed) or its cross size style resolved to a
+///     definite size. Otherwise it is content-based and therefore indefinite.
 inline fn item_known_dimension_definiteness(constants: *const AlgoConstants, item: *const FlexItem) Size(bool) {
     const dir = constants.dir;
-    const main_is_definite = constants.has_definite_main_size or item.flex_basis_is_definite;
+    const height_is_definite = if (dir.is_row()) blk: {
+        const has_cross_auto_margins = item.margin_is_auto.cross_start(dir) or item.margin_is_auto.cross_end(dir);
+        const cross_size = item.size_style.cross(dir);
+        const is_stretched = !has_cross_auto_margins and
+            (cross_size.is_stretch() or (is_stretch_alignment(item.align_self) and cross_size.is_auto()));
+        break :blk is_stretched or item.size.cross(dir) != null;
+    } else constants.has_definite_main_size or item.flex_basis_is_definite;
 
-    // An item's cross size is definite if it is stretched (it stretches to the flex line, whose
-    // size is known by the time the item's final layout is performed), or if its cross size style
-    // resolved to a definite size. Additionally, a non-stretched item's cross *width* is fit-content
-    // sized, and a size resolved by fit-content sizing against definite available space is itself
-    // definite (<https://www.w3.org/TR/css-sizing-3/#definite>). The same does not apply to cross
-    // heights, which are content-based and therefore indefinite when not stretched.
-
-    const has_cross_auto_margins = item.margin_is_auto.cross_start(dir) or item.margin_is_auto.cross_end(dir);
-    const cross_size = item.size_style.cross(dir);
-    const is_stretched = !has_cross_auto_margins and
-        (cross_size.is_stretch() or (is_stretch_alignment(item.align_self) and cross_size.is_auto()));
-    const cross_is_definite = is_stretched or
-        item.size.cross(dir) != null or
-        (!dir.is_row() and constants.cross_axis_available_space_is_definite);
-
-    var result = Size(bool){ .width = true, .height = true };
-    result.set_main(dir, main_is_definite);
-    result.set_cross(dir, cross_is_definite);
-    return result;
+    return .{ .width = true, .height = height_is_definite };
 }
 
 /// Determine the container's main size (if not already known)

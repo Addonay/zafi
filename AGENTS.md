@@ -64,13 +64,13 @@ git clone https://github.com/Addonay/zafi && cd zafi
 git checkout feat/style-view        # the in-flight work (or dev)
 bash tools/fetch-reference.sh       # clones Taffy at the pin into .references/taffy
 zig build test && zig build test -Dserde=true
-cd tools && zig build fixtures      # full Taffy XML corpus; expect 6696/6696
+cd tools && zig build fixtures      # full Taffy XML corpus; expect 6800/6800
 ```
 
 - The Taffy reference **must** live at `.references/taffy` (gitignored). The
   fixture runner has that path baked in (`tools/build.zig`). It must be a real
   clone of upstream `https://github.com/DioxusLabs/taffy` at
-  `497de49c200daee81a18ce627bec98d5340ae57a` (v0.16.0). **No symlinks to other local
+  `d0ab9cf7344d702d2d24774d31e5237bde989c14` (v0.16.1). **No symlinks to other local
   projects**: the owner was explicit about this.
 - Tools are a separate Zig package in `tools/` that depends on `..` by path:
   `cd tools && zig build fixtures | fixtures-bin | bench-bin | bench-compare | audit | parity`.
@@ -82,7 +82,7 @@ cd tools && zig build fixtures      # full Taffy XML corpus; expect 6696/6696
 
 1. `zig build test`
 2. `zig build test -Dserde=true`
-3. `cd tools && zig build fixtures` → **6696/6696** at `497de49c`
+3. `cd tools && zig build fixtures` → **6800/6800** at `d0ab9cf7`
 4. `cd tools && zig build parse-parity` → **0 mismatches, 0 memory failures**
    (CSS parsers vs Taffy; see below).
 5. `zig build test -Doptimize=ReleaseSafe` is a good extra check.
