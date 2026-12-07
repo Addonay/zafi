@@ -276,6 +276,9 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
     width = size.width;
     var height = size.height;
 
+    // A height measured from the item's contents is not definite, so percentages within the item
+    // must not resolve against it.
+    var height_is_definite = true;
     if (height == null) {
         if (position.is_out_of_flow()) {
             if (inset_vertical.start != null and inset_vertical.end != null) {
@@ -287,17 +290,20 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
         if (keyword_height) |resolution| {
             height = switch (resolution) {
                 .exact => |value| value,
-                .measure => |available_height| keyword_measured_size.height orelse (try TreeApi.measure_child_size(tree_ref, 
-                    node,
-                    .{ .width = width, .height = null },
-                    map_optional_some(grid_area_size),
-                    .{
-                        .width = if (width) |w| .{ .definite = w } else .{ .definite = grid_area_minus_item_margins_size.width },
-                        .height = available_height,
-                    },
-                    .inherent_size,
-                    .vertical,
-                    .{ .start = false, .end = false })),
+                .measure => |available_height| blk: {
+                    height_is_definite = false;
+                    break :blk keyword_measured_size.height orelse (try TreeApi.measure_child_size(tree_ref,
+                        node,
+                        .{ .width = width, .height = null },
+                        map_optional_some(grid_area_size),
+                        .{
+                            .width = if (width) |w| .{ .definite = w } else .{ .definite = grid_area_minus_item_margins_size.width },
+                            .height = available_height,
+                        },
+                        .inherent_size,
+                        .vertical,
+                        .{ .start = false, .end = false }));
+                },
             };
         }
     }
@@ -328,13 +334,16 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
         break :blk .{ .width = measured.width, .height = measured.height };
     } else .{ .width = width, .height = height };
 
-    var layout_output = try TreeApi.perform_child_layout(tree_ref, 
-        node,
-        layout_size,
-        map_optional_some(grid_area_size),
-        map_optional_definite(grid_area_minus_item_margins_size),
-        .inherent_size,
-        .{ .start = false, .end = false });
+    var layout_output = try TreeApi.compute_child_layout(tree_ref, node, .{
+        .run_mode = .perform_layout,
+        .sizing_mode = .inherent_size,
+        .axis = .both,
+        .known_dimensions = layout_size,
+        .known_dimensions_are_definite = .{ .width = true, .height = height_is_definite },
+        .parent_size = map_optional_some(grid_area_size),
+        .available_space = map_optional_definite(grid_area_minus_item_margins_size),
+        .vertical_margins_are_collapsible = .{ .start = false, .end = false },
+    });
 
     // Resolve final size
     const resolved_final_size = layout_size.unwrap_or(layout_output.size);

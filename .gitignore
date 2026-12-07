@@ -6,6 +6,7 @@ zig-pkg/
 
 # Pinned Taffy verification checkout (restored by tools/fetch-reference.sh)
 .references/
+.ref/
 
 # Rust build artifacts (bench + parity mirrors)
 target/

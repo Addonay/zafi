@@ -36,6 +36,13 @@ pub fn is_intrinsic(value: dimension.Dimension) bool {
     };
 }
 
+/// The output of `resolve_absolute_sizing_keywords`.
+pub const AbsoluteSizingKeywordsOutput = struct {
+    /// Whether the height was resolved by measuring the item's content (`min-content`,
+    /// `max-content` or `fit-content`). Such a height is not definite.
+    height_is_measured: bool,
+};
+
 /// Resolve the sizing keywords (`min-content`, `max-content`, `fit-content`,
 /// `fit-content(...)`, and `stretch`) on the size styles of an absolutely
 /// positioned item, filling in the corresponding `known_dimensions` axes.
@@ -55,7 +62,7 @@ pub fn resolve_absolute_sizing_keywords(comptime Tree: type, tree_ref: *Tree,
     area_size: geometry.Size(f32),
     inset: geometry.Rect(?f32),
     margin: geometry.Rect(?f32),
-    sizing_mode: layout.SizingMode) !void {
+    sizing_mode: layout.SizingMode) !AbsoluteSizingKeywordsOutput {
     const stretch_width = @max(area_size.width - (inset.left orelse 0) - (inset.right orelse 0) - (margin.left orelse 0) - (margin.right orelse 0), 0);
     const stretch_height = @max(area_size.height - (inset.top orelse 0) - (inset.bottom orelse 0) - (margin.top orelse 0) - (margin.bottom orelse 0), 0);
 
@@ -67,6 +74,8 @@ pub fn resolve_absolute_sizing_keywords(comptime Tree: type, tree_ref: *Tree,
         resolve_sizing_keyword(size_style.height, stretch_height, area_size.height)
     else
         null;
+
+    const height_is_measured = if (keyword_height) |resolution| resolution == .measure else false;
 
     const to_optional = geometry.Size(?f32){ .width = area_size.width, .height = area_size.height };
     const line_false = geometry.Line(bool){ .start = false, .end = false };
@@ -85,7 +94,7 @@ pub fn resolve_absolute_sizing_keywords(comptime Tree: type, tree_ref: *Tree,
                             sizing_mode,
                             line_false);
                         known_dimensions.* = .{ .width = measured_size.width, .height = measured_size.height };
-                        return;
+                        return .{ .height_is_measured = height_is_measured };
                     },
                     // Only the width is measurement-backed: fall through to the
                     // per-axis path below so the height keyword is still applied.
@@ -126,4 +135,6 @@ pub fn resolve_absolute_sizing_keywords(comptime Tree: type, tree_ref: *Tree,
                 line_false),
         };
     }
+
+    return .{ .height_is_measured = height_is_measured };
 }

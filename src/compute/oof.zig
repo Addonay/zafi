@@ -533,10 +533,10 @@ pub fn layout_oof_box(comptime Tree: type, tree_ref: *Tree,
     // Resolve any sizing keywords (min-content, max-content, fit-content,
     // fit-content(...), stretch) in the size styles. An explicitly sized axis
     // takes precedence over the automatic size below.
-    if (size_style.width.is_sizing_keyword() or size_style.height.is_sizing_keyword()) {
-        try sizing_keyword.resolve_absolute_sizing_keywords(
+    const keyword_height_is_measured = if (size_style.width.is_sizing_keyword() or size_style.height.is_sizing_keyword()) blk: {
+        const keywords_output = try sizing_keyword.resolve_absolute_sizing_keywords(
             Tree,
-tree_ref,
+            tree_ref,
             candidate.node,
             &known_dimensions,
             size_style,
@@ -545,7 +545,8 @@ tree_ref,
             .{ .left = margin.left, .right = margin.right, .top = margin.top, .bottom = margin.bottom },
             .content_size);
         known_dimensions = math.optional_size_maybe_clamp(known_dimensions.maybe_apply_aspect_ratio(aspect_ratio), min_size, max_size);
-    }
+        break :blk keywords_output.height_is_measured;
+    } else false;
 
     // Resolve automatic sizes (https://www.w3.org/TR/css-position-3/#abspos-auto-size).
     //
@@ -594,9 +595,10 @@ tree_ref,
         known_dimensions.width = math.f32_maybe_clamp(width, min_size.width, max_size.width);
         known_dimensions = math.optional_size_maybe_clamp(known_dimensions.maybe_apply_aspect_ratio(aspect_ratio), min_size, max_size);
     }
-    // An auto (content-sized) height is not definite for the box's children:
-    // their percentage heights behave as `auto` (CSS2 §10.5).
-    const height_is_definite = known_dimensions.height != null;
+    // A height that is measured from the box's content (rather than coming from its styles, its
+    // containing block, or an aspect ratio) is not definite: percentage heights of the box's
+    // children do not resolve against it.
+    const height_is_definite = known_dimensions.height != null and !keyword_height_is_measured;
     if (known_dimensions.width == null or known_dimensions.height == null) {
         measured_size = try TreeApi.measure_child_size_both(tree_ref, 
             candidate.node,

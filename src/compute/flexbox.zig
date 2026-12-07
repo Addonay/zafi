@@ -211,14 +211,15 @@ pub const AlgoConstants = struct {
     /// it is indefinite for the purposes of resolving percentage sizes of items and collecting items
     /// into flex lines. See <https://www.w3.org/TR/css-flexbox-1/#definite-sizes>.
     known_main_size_is_definite: bool,
+    /// Whether the known cross size of the node (if any) is definite. This is `false` when a parent
+    /// imposes a cross size on this node that is derived from the node's own content, in which case
+    /// it is indefinite for the purposes of resolving percentage sizes of items.
+    known_cross_size_is_definite: bool,
     /// Whether the node has a known main size which is definite (as of the start of layout,
     /// before the main size is determined from the node's contents)
     has_definite_main_size: bool,
     /// Whether the node has a known cross size which is definite
     has_definite_cross_size: bool,
-    /// Whether the cross-axis space that non-stretched items are fit-content sized into is
-    /// definite (either the node's cross size is definite, or the cross-axis available space is).
-    cross_axis_available_space_is_definite: bool,
 
     /// The size of the virtual container containing the flex items.
     container_size: Size(f32),
@@ -353,12 +354,11 @@ fn compute_preliminary(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, in
     // Define some general constants we will need for the remainder of the algorithm.
     var constants = try compute_constants(
         Tree,
-tree_ref,
+        tree_ref,
         node_style,
         known_dimensions,
         inputs.known_dimensions_are_definite,
-        parent_size,
-        inputs.available_space);
+        parent_size);
 
     // A container with no children has no flex items or lines, so its size follows directly
     // from its own style and the available space.
@@ -372,7 +372,8 @@ tree_ref,
 
     // 1. Generate anonymous flex items as described in §4 Flex Items.
     var has_hidden_children = false;
-    var flex_items = try generate_anonymous_flex_items(Tree, tree_ref, node_id, &constants, &has_hidden_children);
+    var has_oof_children = false;
+    var flex_items = try generate_anonymous_flex_items(Tree, tree_ref, node_id, &constants, &has_hidden_children, &has_oof_children);
     defer flex_items.deinit(TreeApi.scratch_allocator(tree_ref));
 
     // 9.2. Line Length Determination
@@ -487,14 +488,17 @@ tree_ref,
     align_flex_lines_per_align_content(flex_lines, &constants, total_line_cross_size);
 
     // Do a final layout pass and gather the resulting layouts
-    const inflow_overflow_rect = try final_layout_pass(Tree, tree_ref, flex_lines, &constants);
+    var has_bubbled_oof = false;
+    const inflow_overflow_rect = try final_layout_pass(Tree, tree_ref, flex_lines, &constants, &has_bubbled_oof);
 
     // Collect out-of-flow candidates in document order (direct out-of-flow children
     // interleaved with candidates bubbled from in-flow children's subtrees). These are
     // laid out by the out-of-flow positioning pass (`oof.compute_oof_layout`), which runs
     // after this algorithm.
     var candidates: layout.OofCandidates = .empty;
-    try collect_oof_candidates(Tree, tree_ref, node_id, &constants, flex_lines, &candidates);
+    if (has_oof_children or has_bubbled_oof) {
+        try collect_oof_candidates(Tree, tree_ref, node_id, &constants, flex_lines, &candidates);
+    }
 
     if (has_hidden_children) {
         const len = try TreeApi.child_count(tree_ref, node_id);
@@ -782,8 +786,7 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
     node_style: anytype,
     known_dimensions: Size(?f32),
     known_dimensions_are_definite: Size(bool),
-    parent_size: Size(?f32),
-    available_space: Size(AvailableSpace)) !AlgoConstants {
+    parent_size: Size(?f32)) !AlgoConstants {
     _ = tree_ref;
     const dir = node_style.get(.flex_direction);
     const is_row = dir.is_row();
@@ -826,8 +829,8 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
     const node_inner_size = math.optional_size_maybe_sub(node_outer_size, to_optional_size(content_box_inset.sum_axes()));
     const known_main_size_is_definite = known_dimensions_are_definite.main(dir);
     const has_definite_main_size = known_main_size_is_definite and known_dimensions.main(dir) != null;
-    const has_definite_cross_size = known_dimensions_are_definite.cross(dir) and known_dimensions.cross(dir) != null;
-    const cross_axis_available_space_is_definite = has_definite_cross_size or available_space.cross(dir).is_definite();
+    const known_cross_size_is_definite = known_dimensions_are_definite.cross(dir);
+    const has_definite_cross_size = known_cross_size_is_definite and known_dimensions.cross(dir) != null;
     const gap = Size(f32){
         .width = node_style.get(.gap).width.resolve(node_inner_size.width orelse 0),
         .height = node_style.get(.gap).height.resolve(node_inner_size.height orelse 0),
@@ -862,9 +865,9 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
         .node_outer_size = node_outer_size,
         .node_inner_size = node_inner_size,
         .known_main_size_is_definite = known_main_size_is_definite,
+        .known_cross_size_is_definite = known_cross_size_is_definite,
         .has_definite_main_size = has_definite_main_size,
         .has_definite_cross_size = has_definite_cross_size,
-        .cross_axis_available_space_is_definite = cross_axis_available_space_is_definite,
         .container_size = container_size,
         .inner_container_size = inner_container_size,
     };
@@ -897,21 +900,18 @@ fn resolve_relative_inset(inset: Rect(?f32), constants: *const AlgoConstants) F3
 /// # [9.1. Initial Setup](https://www.w3.org/TR/css-flexbox-1/#box-manip)
 ///
 /// - [**Generate anonymous flex items**](https://www.w3.org/TR/css-flexbox-1/#algo-anon-box) as described in [§4 Flex Items](https://www.w3.org/TR/css-flexbox-1/#flex-items).
-inline fn generate_anonymous_flex_items(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, constants: *const AlgoConstants, has_hidden_children: *bool) !std.ArrayList(FlexItem) {
+inline fn generate_anonymous_flex_items(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, constants: *const AlgoConstants, has_hidden_children: *bool, has_oof_children: *bool) !std.ArrayList(FlexItem) {
     const TreeApi = LayoutTree(Tree);
     // Percentage sizes of items resolve against the container's inner size, but only if that size
-    // is definite. A known main size which is derived from the container's own content is treated
-    // as indefinite here.
-    // The same holds for the cross size (e.g. the content-sized height of an
-    // auto-height absolutely positioned container).
-    const main_resolution_size = if (constants.known_main_size_is_definite)
-        constants.node_inner_size
-    else
-        constants.node_inner_size.with_main(constants.dir, null);
-    const percent_resolution_size = if (constants.has_definite_cross_size)
-        main_resolution_size
-    else
-        main_resolution_size.with_cross(constants.dir, null);
+    // is definite. A known size which is derived from the container's own content is treated as
+    // indefinite here. (Only a height can be indefinite: a known width is always definite.)
+    var percent_resolution_size = constants.node_inner_size;
+    if (!constants.known_main_size_is_definite) {
+        percent_resolution_size.set_main(constants.dir, null);
+    }
+    if (!constants.known_cross_size_is_definite) {
+        percent_resolution_size.set_cross(constants.dir, null);
+    }
 
     const allocator = TreeApi.scratch_allocator(tree_ref);
     var items = std.ArrayList(FlexItem).empty;
@@ -930,82 +930,92 @@ inline fn generate_anonymous_flex_items(comptime Tree: type, tree_ref: *Tree, no
             has_hidden_children.* = true;
             continue;
         }
-        if (child_style.get(.position).is_out_of_flow()) continue;
+        if (child_style.get(.position).is_out_of_flow()) {
+            has_oof_children.* = true;
+            continue;
+        }
 
-        const item = if (box_lengths_have_calc(child_style))
-            new_flex_item(child_style, child, index, constants, percent_resolution_size, true)
-        else
-            new_flex_item(child_style, child, index, constants, percent_resolution_size, false);
-        try items.append(allocator, item);
+        const slot = items.addOneAssumeCapacity();
+        if (box_lengths_have_calc(child_style)) {
+            init_flex_item_in_place(slot, child_style, child, index, constants, percent_resolution_size, true);
+        } else {
+            init_flex_item_in_place(slot, child_style, child, index, constants, percent_resolution_size, false);
+        }
     }
     return items;
 }
 
-/// One flex item for `child`, resolving its box lengths with the calc-capable
-/// or calc-free resolvers.
-inline fn new_flex_item(child_style: anytype, child: NodeId, index: usize, constants: *const AlgoConstants, percent_resolution_size: Size(?f32), comptime with_calc: bool) FlexItem {
+const flex_zero_length_bits: u64 = style.compact_length.CompactLength.length(0).bits;
+
+inline fn flexLpRectIsZero(r: Rect(LengthPercentage)) bool {
+    return ((r.left.value.bits ^ flex_zero_length_bits) |
+        (r.right.value.bits ^ flex_zero_length_bits) |
+        (r.top.value.bits ^ flex_zero_length_bits) |
+        (r.bottom.value.bits ^ flex_zero_length_bits)) == 0;
+}
+
+/// Initialise one flex item directly in its slot, resolving its box lengths
+/// with the calc-capable or calc-free resolvers.
+inline fn init_flex_item_in_place(slot: *FlexItem, child_style: anytype, child: NodeId, index: usize, constants: *const AlgoConstants, percent_resolution_size: Size(?f32), comptime with_calc: bool) void {
     const R = Resolvers(with_calc);
     const aspect_ratio = child_style.get(.aspect_ratio);
-    const padding = R.resolve_length_rect(child_style.get(.padding), constants.node_inner_size.width);
-    const border = R.resolve_length_rect(child_style.get(.border), constants.node_inner_size.width);
-    const pb_sum = padding.sum_axes().add(border.sum_axes());
-    const box_sizing_adjustment = if (child_style.get(.box_sizing) == .content_box) pb_sum else geometry.SIZE_F32_ZERO;
+    const raw_padding = child_style.get(.padding);
+    const raw_border = child_style.get(.border);
+    const padding = if (flexLpRectIsZero(raw_padding)) geometry.RECT_F32_ZERO else R.resolve_length_rect(raw_padding, constants.node_inner_size.width);
+    const border = if (flexLpRectIsZero(raw_border)) geometry.RECT_F32_ZERO else R.resolve_length_rect(raw_border, constants.node_inner_size.width);
+    const pb_zero = flexLpRectIsZero(raw_padding) and flexLpRectIsZero(raw_border);
+    const box_sizing_adjustment = if (!pb_zero and child_style.get(.box_sizing) == .content_box)
+        padding.sum_axes().add(border.sum_axes())
+    else
+        geometry.SIZE_F32_ZERO;
+    const raw_size = R.resolve_dimension_size(child_style.get(.size), percent_resolution_size);
+    const resolved_size = if (aspect_ratio != null) raw_size.maybe_apply_aspect_ratio(aspect_ratio) else raw_size;
 
-    return FlexItem{
-        .node = child,
-        .order = @intCast(index),
-        .size = size_maybe_add(
-            R.resolve_dimension_size(child_style.get(.size), percent_resolution_size).maybe_apply_aspect_ratio(aspect_ratio),
-            box_sizing_adjustment),
-        .size_style = child_style.get(.size),
-        .min_size = size_maybe_add(
-            R.resolve_auto_size(child_style.get(.min_size), percent_resolution_size),
-            box_sizing_adjustment),
-        .max_size = size_maybe_add(
-            R.resolve_auto_size(child_style.get(.max_size), percent_resolution_size),
-            box_sizing_adjustment),
-        .aspect_ratio = aspect_ratio,
-
-        .relative_inset = if (child_style.get(.position) == .relative)
-            resolve_relative_inset(
-                R.resolve_auto_rect_size_to_option(child_style.get(.inset), constants.node_inner_size),
-                constants)
-        else
-            geometry.SIZE_F32_ZERO,
-        .margin = R.resolve_auto_rect(child_style.get(.margin), constants.node_inner_size.width),
-        .margin_is_auto = auto_rect(child_style.get(.margin)),
-        .padding = padding,
-        .border = border,
-        .align_self = resolve_self_relative(
-            resolve_normal_alignment(child_style.get(.align_self) orelse constants.align_items),
-            child_style.get(.direction),
-            constants.layout_direction,
-            constants.is_column),
-        .overflow = child_style.get(.overflow),
-        .contain = child_style.get(.contain),
-        .scrollbar_width = child_style.get(.scrollbar_width),
-        .flex_grow = child_style.get(.flex_grow),
-        .flex_shrink = child_style.get(.flex_shrink),
-        .flex_basis_is_definite = false,
-        .flex_basis = 0.0,
-        .inner_flex_basis = 0.0,
-        .violation = 0.0,
-        .frozen = false,
-
-        .resolved_minimum_main_size = 0.0,
-        .hypothetical_inner_size = geometry.SIZE_F32_ZERO,
-        .hypothetical_outer_size = geometry.SIZE_F32_ZERO,
-        .target_size = geometry.SIZE_F32_ZERO,
-        .outer_target_size = geometry.SIZE_F32_ZERO,
-        .content_flex_fraction = 0.0,
-
-        .baseline = 0.0,
-
-        .offset_main = 0.0,
-        .offset_cross = 0.0,
-
-        .oof_candidates = .empty,
-    };}
+    slot.node = child;
+    slot.order = @intCast(index);
+    slot.size = if (pb_zero) resolved_size else size_maybe_add(resolved_size, box_sizing_adjustment);
+    slot.size_style = child_style.get(.size);
+    const raw_min = R.resolve_auto_size(child_style.get(.min_size), percent_resolution_size);
+    slot.min_size = if (pb_zero) raw_min else size_maybe_add(raw_min, box_sizing_adjustment);
+    const raw_max = R.resolve_auto_size(child_style.get(.max_size), percent_resolution_size);
+    slot.max_size = if (pb_zero) raw_max else size_maybe_add(raw_max, box_sizing_adjustment);
+    slot.aspect_ratio = aspect_ratio;
+    slot.relative_inset = if (child_style.get(.position) == .relative)
+        resolve_relative_inset(
+            R.resolve_auto_rect_size_to_option(child_style.get(.inset), constants.node_inner_size),
+            constants)
+    else
+        geometry.SIZE_F32_ZERO;
+    slot.margin = R.resolve_auto_rect(child_style.get(.margin), constants.node_inner_size.width);
+    slot.margin_is_auto = auto_rect(child_style.get(.margin));
+    slot.padding = padding;
+    slot.border = border;
+    slot.align_self = resolve_self_relative(
+        resolve_normal_alignment(child_style.get(.align_self) orelse constants.align_items),
+        child_style.get(.direction),
+        constants.layout_direction,
+        constants.is_column);
+    slot.overflow = child_style.get(.overflow);
+    slot.contain = child_style.get(.contain);
+    slot.scrollbar_width = child_style.get(.scrollbar_width);
+    slot.flex_grow = child_style.get(.flex_grow);
+    slot.flex_shrink = child_style.get(.flex_shrink);
+    slot.flex_basis_is_definite = false;
+    slot.flex_basis = 0.0;
+    slot.inner_flex_basis = 0.0;
+    slot.violation = 0.0;
+    slot.frozen = false;
+    slot.resolved_minimum_main_size = 0.0;
+    slot.hypothetical_inner_size = geometry.SIZE_F32_ZERO;
+    slot.hypothetical_outer_size = geometry.SIZE_F32_ZERO;
+    slot.target_size = geometry.SIZE_F32_ZERO;
+    slot.outer_target_size = geometry.SIZE_F32_ZERO;
+    slot.content_flex_fraction = 0.0;
+    slot.baseline = 0.0;
+    slot.offset_main = 0.0;
+    slot.offset_cross = 0.0;
+    slot.oof_candidates = .empty;
+}
 
 /// Determine the available main and cross space for the flex items.
 ///
@@ -1081,8 +1091,8 @@ inline fn determine_flex_base_size(comptime Tree: type, tree_ref: *Tree,
         // Available space for child sizing (excluding the child's margins)
         // Min/max sizes transferred through the aspect ratio are taken into account here
         // https://github.com/w3c/csswg-drafts/issues/10997
-        const transferred_min_size = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio);
-        const transferred_max_size = child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio);
+        const transferred_min_size = if (child.aspect_ratio != null) child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio) else child.min_size;
+        const transferred_max_size = if (child.aspect_ratio != null) child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio) else child.max_size;
         const child_min_cross = transferred_min_size.cross(dir);
         const child_max_cross = transferred_max_size.cross(dir);
 
@@ -1480,32 +1490,28 @@ fn collect_balanced_flex_lines(
 }
 
 /// Compute whether each of an item's known dimensions should be treated as definite when performing
-/// layout on the item. An item's post-flexing main size is only treated as definite if the container
-/// has a definite main size or the item's used flex basis is definite.
-/// See <https://www.w3.org/TR/css-flexbox-1/#definite-sizes>
+/// layout on the item.
+///
+/// An item's width is always definite: it is resolved before the item's contents are laid out, so
+/// percentage widths within the item always resolve against it.
+///
+/// An item's height is only definite if:
+///   - It is the main size, and the container has a definite main size or the item's used flex basis
+///     is definite. See <https://www.w3.org/TR/css-flexbox-1/#definite-sizes>
+///   - It is the cross size, and the item is stretched (it stretches to the flex line, whose size is
+///     known by the time the item's final layout is performed) or its cross size style resolved to a
+///     definite size. Otherwise it is content-based and therefore indefinite.
 inline fn item_known_dimension_definiteness(constants: *const AlgoConstants, item: *const FlexItem) Size(bool) {
     const dir = constants.dir;
-    const main_is_definite = constants.has_definite_main_size or item.flex_basis_is_definite;
+    const height_is_definite = if (dir.is_row()) blk: {
+        const has_cross_auto_margins = item.margin_is_auto.cross_start(dir) or item.margin_is_auto.cross_end(dir);
+        const cross_size = item.size_style.cross(dir);
+        const is_stretched = !has_cross_auto_margins and
+            (cross_size.is_stretch() or (is_stretch_alignment(item.align_self) and cross_size.is_auto()));
+        break :blk is_stretched or item.size.cross(dir) != null;
+    } else constants.has_definite_main_size or item.flex_basis_is_definite;
 
-    // An item's cross size is definite if it is stretched (it stretches to the flex line, whose
-    // size is known by the time the item's final layout is performed), or if its cross size style
-    // resolved to a definite size. Additionally, a non-stretched item's cross *width* is fit-content
-    // sized, and a size resolved by fit-content sizing against definite available space is itself
-    // definite (<https://www.w3.org/TR/css-sizing-3/#definite>). The same does not apply to cross
-    // heights, which are content-based and therefore indefinite when not stretched.
-
-    const has_cross_auto_margins = item.margin_is_auto.cross_start(dir) or item.margin_is_auto.cross_end(dir);
-    const cross_size = item.size_style.cross(dir);
-    const is_stretched = !has_cross_auto_margins and
-        (cross_size.is_stretch() or (is_stretch_alignment(item.align_self) and cross_size.is_auto()));
-    const cross_is_definite = is_stretched or
-        item.size.cross(dir) != null or
-        (!dir.is_row() and constants.cross_axis_available_space_is_definite);
-
-    var result = Size(bool){ .width = true, .height = true };
-    result.set_main(dir, main_is_definite);
-    result.set_cross(dir, cross_is_definite);
-    return result;
+    return .{ .width = true, .height = height_is_definite };
 }
 
 /// Determine the container's main size (if not already known)
@@ -2633,7 +2639,8 @@ fn calculate_flex_item(comptime Tree: type, tree_ref: *Tree,
     line_offset_cross: f32,
     total_overflow_rect: *Rect(f32),
     border: Rect(f32),
-    constants: *const AlgoConstants) !void {
+    constants: *const AlgoConstants,
+    has_bubbled_oof: *bool) !void {
     const TreeApi = LayoutTree(Tree);
     const container_size = constants.container_size;
     const node_inner_size = constants.node_inner_size;
@@ -2714,15 +2721,13 @@ fn calculate_flex_item(comptime Tree: type, tree_ref: *Tree,
         .border = item.border,
         .margin = item.margin,
     });
-    // Taffy mirrors the unrounded layout into the final layout here so the item is
-    // readable before the rounding pass rewrites it.
-    try TreeApi.set_final_layout(tree_ref, item.node, (try TreeApi.unrounded_layout(tree_ref, item.node)));
 
     // Keep out-of-flow candidates from the item's subtree, translating anchors from
     // item-relative to container-relative coordinates
     item.oof_candidates = layout_output.oof_candidates;
     layout_output.oof_candidates = .empty;
     if (item.oof_candidates.items.len != 0) {
+        has_bubbled_oof.* = true;
         oof.translateCandidates(&item.oof_candidates, location);
     }
 
@@ -2756,7 +2761,8 @@ fn calculate_layout_line(comptime Tree: type, tree_ref: *Tree,
     total_offset_cross: *f32,
     overflow_rect: *Rect(f32),
     border: Rect(f32),
-    constants: *const AlgoConstants) !void {
+    constants: *const AlgoConstants,
+    has_bubbled_oof: *bool) !void {
     const container_size = constants.container_size;
     const padding_border = constants.content_box_inset;
     const direction = constants.dir;
@@ -2778,27 +2784,29 @@ fn calculate_layout_line(comptime Tree: type, tree_ref: *Tree,
             index -= 1;
             try calculate_flex_item(
                 Tree,
-tree_ref,
+                tree_ref,
                 &line.items[index],
                 &total_offset_main,
                 total_offset_cross.*,
                 line_offset_cross,
                 overflow_rect,
                 border,
-                constants);
+                constants,
+                has_bubbled_oof);
         }
     } else {
         for (line.items) |*item| {
             try calculate_flex_item(
                 Tree,
-tree_ref,
+                tree_ref,
                 item,
                 &total_offset_main,
                 total_offset_cross.*,
                 line_offset_cross,
                 overflow_rect,
                 border,
-                constants);
+                constants,
+                has_bubbled_oof);
         }
     }
 
@@ -2810,7 +2818,8 @@ tree_ref,
 /// Do a final layout pass and collect the resulting layouts.
 inline fn final_layout_pass(comptime Tree: type, tree_ref: *Tree,
     flex_lines: []FlexLine,
-    constants: *const AlgoConstants) !Rect(f32) {
+    constants: *const AlgoConstants,
+    has_bubbled_oof: *bool) !Rect(f32) {
     var total_offset_cross: f32 = if (constants.is_column and constants.layout_direction.is_rtl())
         constants.container_size.width - constants.content_box_inset.cross_end(constants.dir)
     else
@@ -2824,23 +2833,25 @@ inline fn final_layout_pass(comptime Tree: type, tree_ref: *Tree,
             index -= 1;
             try calculate_layout_line(
                 Tree,
-tree_ref,
+                tree_ref,
                 &flex_lines[index],
                 &total_offset_cross,
                 &overflow_rect,
                 constants.border,
-                constants);
+                constants,
+                has_bubbled_oof);
         }
     } else {
         for (flex_lines) |*line| {
             try calculate_layout_line(
                 Tree,
-tree_ref,
+                tree_ref,
                 line,
                 &total_offset_cross,
                 &overflow_rect,
                 constants.border,
-                constants);
+                constants,
+                has_bubbled_oof);
         }
     }
 

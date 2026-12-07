@@ -43,7 +43,7 @@ pub const util = @import("util/root.zig");
 pub const GridTrack = grid_track.GridTrack;
 pub const GridItem = grid_item.GridItem;
 pub const InFlowChild = grid_item.InFlowChild;
-const TrackSizeEstimateFn = grid_item.TrackSizeEstimateFn;
+const TrackSizeEstimateMode = grid_item.TrackSizeEstimateMode;
 pub const TrackCounts = grid_track_counts.TrackCounts;
 pub const CellOccupancyMatrix = cell_occupancy.CellOccupancyMatrix;
 pub const NamedLineResolver = named.NamedLineResolver;
@@ -295,25 +295,26 @@ pub fn deinitDetailedGridInfo(pointer: *const anyopaque, allocator: std.mem.Allo
     allocator.destroy(info);
 }
 
-/// Track size estimate functions matching Taffy's closures passed to
-/// `track_sizing_algorithm`.
-// Track-size estimate functions, matching Taffy's closures passed to
-// `track_sizing_algorithm`. They are generic over the tree type so they can be
-// used with any `LayoutTree` implementation; see `estimate_fns`.
-fn estimate_track_max_definite(comptime Tree: type) TrackSizeEstimateFn(Tree) {
-    return struct {
-        fn call(track: GridTrack, parent_size: ?f32, _: *Tree) ?f32 {
-            return track.max_track_sizing_function.definite_value(parent_size);
-        }
-    }.call;
+const AutoGridOccupancy = struct {
+    item_count: usize,
+    primary_len: usize,
+    is_row_flow: bool,
+};
+
+fn auto_column_has_items(context: ?*const anyopaque, index: usize) bool {
+    const occ: *const AutoGridOccupancy = @ptrCast(@alignCast(context orelse return false));
+    return if (occ.is_row_flow)
+        index < @min(occ.item_count, occ.primary_len)
+    else
+        index * occ.primary_len < occ.item_count;
 }
 
-fn estimate_track_base_size(comptime Tree: type) TrackSizeEstimateFn(Tree) {
-    return struct {
-        fn call(track: GridTrack, _: ?f32, _: *Tree) ?f32 {
-            return track.base_size;
-        }
-    }.call;
+fn auto_row_has_items(context: ?*const anyopaque, index: usize) bool {
+    const occ: *const AutoGridOccupancy = @ptrCast(@alignCast(context orelse return false));
+    return if (occ.is_row_flow)
+        index * occ.primary_len < occ.item_count
+    else
+        index < @min(occ.item_count, occ.primary_len);
 }
 
 fn column_has_items(context: ?*const anyopaque, index: usize) bool {
@@ -482,48 +483,120 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
     name_resolver.set_explicit_column_count(explicit_col_count);
     name_resolver.set_explicit_row_count(explicit_row_count);
 
-    // Resolve each item's named lines once, before the grid size estimate, so
-    // implicit tracks implied by named lines are estimated too (Taffy 4f18a82).
-    const item_placements = try scratch.alloc(placement.AxisPlacement, in_flow_children.items.len);
-    defer scratch.free(item_placements);
-    for (in_flow_children.items, item_placements) |entry, *item_placement| {
-        item_placement.* = placement.resolve_child_placement(&name_resolver, TreeApi.get_style(tree_ref, entry.node), explicit_col_count, explicit_row_count);
+    // Check whether every in-flow child uses default auto/auto 1x1 placement.
+    // Most real grids have no explicit per-item line placements; in that case
+    // placement is sequential modulo the explicit primary track count and we
+    // can bypass both the placement array and the interval occupancy matrix.
+    const auto_flow = node_style.get(.grid_auto_flow);
+    const primary_axis = grid.primary_axis(auto_flow);
+    const explicit_primary: usize = if (primary_axis == .horizontal) explicit_col_count else explicit_row_count;
+    const explicit_secondary: usize = if (primary_axis == .horizontal) explicit_row_count else explicit_col_count;
+    const child_len = in_flow_children.items.len;
+
+    var all_auto_1x1 = explicit_primary > 0 and child_len > 0;
+    if (all_auto_1x1) {
+        const used_secondary = (child_len + explicit_primary - 1) / explicit_primary;
+        if (used_secondary > 10_000) {
+            all_auto_1x1 = false;
+        } else {
+            for (in_flow_children.items) |entry| {
+                const cs = TreeApi.get_style(tree_ref, entry.node);
+                const col_p = cs.get(.grid_column);
+                const row_p = cs.get(.grid_row);
+                if (col_p.start != .auto or col_p.end != .auto or row_p.start != .auto or row_p.end != .auto) {
+                    all_auto_1x1 = false;
+                    break;
+                }
+            }
+        }
     }
 
-    // 3. Implicit Grid: Estimate Track Counts
-    const estimate = implicit_grid.compute_grid_size_estimate(explicit_col_count, explicit_row_count, item_placements);
-
-    // 4. Grid Item Placement
     var items = std.ArrayList(GridItem).empty;
     defer items.deinit(scratch);
-    var cell_occupancy_matrix = CellOccupancyMatrix.with_track_counts_using_allocator(scratch, estimate.columns, estimate.rows);
-    defer cell_occupancy_matrix.deinit();
-
-    try placement.place_grid_items(
-        Tree,
-        scratch,
-        &cell_occupancy_matrix,
-        &items,
-        in_flow_children.items,
-        tree_ref,
-        node_style.get(.grid_auto_flow),
-        align_items,
-        justify_items,
-        item_placements);
-
-    // Extract track counts from previous step (auto-placement can expand the number of tracks)
-    const final_col_counts = cell_occupancy_matrix.track_counts(.horizontal);
-    const final_row_counts = cell_occupancy_matrix.track_counts(.vertical);
-    const final_col_counts_value = final_col_counts.*;
-    const final_row_counts_value = final_row_counts.*;
-
-    // 5. Initialize Tracks
     var columns = std.ArrayList(GridTrack).empty;
     defer columns.deinit(scratch);
     var rows = std.ArrayList(GridTrack).empty;
     defer rows.deinit(scratch);
-    try explicit_grid.initialize_grid_tracks(&columns, scratch, final_col_counts_value, node_style, .horizontal, explicit_cols.auto_repetitions, &cell_occupancy_matrix, column_has_items);
-    try explicit_grid.initialize_grid_tracks(&rows, scratch, final_row_counts_value, node_style, .vertical, explicit_rows.auto_repetitions, &cell_occupancy_matrix, row_has_items);
+    var final_col_counts_value: grid_track_counts.TrackCounts = undefined;
+    var final_row_counts_value: grid_track_counts.TrackCounts = undefined;
+
+    if (all_auto_1x1) {
+        const used_secondary = (child_len + explicit_primary - 1) / explicit_primary;
+        const implicit_secondary: u16 = if (used_secondary > explicit_secondary) @intCast(used_secondary - explicit_secondary) else 0;
+        const primary_counts = grid_track_counts.TrackCounts.from_raw(0, @intCast(explicit_primary), 0);
+        const secondary_counts = grid_track_counts.TrackCounts.from_raw(0, @intCast(explicit_secondary), implicit_secondary);
+        final_col_counts_value = if (primary_axis == .horizontal) primary_counts else secondary_counts;
+        final_row_counts_value = if (primary_axis == .horizontal) secondary_counts else primary_counts;
+
+        try items.ensureTotalCapacity(scratch, child_len);
+        var p_idx: i16 = 0;
+        var s_idx: i16 = 0;
+        const p_limit: i16 = @intCast(explicit_primary);
+        for (in_flow_children.items) |entry| {
+            const p_span = geometry.Line(coordinates.OriginZeroLine){ .start = .{ .value = p_idx }, .end = .{ .value = p_idx + 1 } };
+            const s_span = geometry.Line(coordinates.OriginZeroLine){ .start = .{ .value = s_idx }, .end = .{ .value = s_idx + 1 } };
+            const col_span = if (primary_axis == .horizontal) p_span else s_span;
+            const row_span = if (primary_axis == .horizontal) s_span else p_span;
+            const slot = items.addOneAssumeCapacity();
+            slot.initInPlace(
+                entry.node,
+                col_span,
+                row_span,
+                TreeApi.get_style(tree_ref, entry.node),
+                align_items,
+                justify_items,
+                entry.source_order,
+            );
+            p_idx += 1;
+            if (p_idx == p_limit) {
+                p_idx = 0;
+                s_idx += 1;
+            }
+        }
+
+        const auto_occ = AutoGridOccupancy{
+            .item_count = child_len,
+            .primary_len = explicit_primary,
+            .is_row_flow = primary_axis == .horizontal,
+        };
+        try explicit_grid.initialize_grid_tracks(&columns, scratch, final_col_counts_value, node_style, .horizontal, explicit_cols.auto_repetitions, &auto_occ, auto_column_has_items);
+        try explicit_grid.initialize_grid_tracks(&rows, scratch, final_row_counts_value, node_style, .vertical, explicit_rows.auto_repetitions, &auto_occ, auto_row_has_items);
+    } else {
+        // Resolve each item's named lines once, before the grid size estimate, so
+        // implicit tracks implied by named lines are estimated too (Taffy 4f18a82).
+        const item_placements = try scratch.alloc(placement.AxisPlacement, child_len);
+        defer scratch.free(item_placements);
+        for (in_flow_children.items, item_placements) |entry, *item_placement| {
+            item_placement.* = placement.resolve_child_placement(&name_resolver, TreeApi.get_style(tree_ref, entry.node), explicit_col_count, explicit_row_count);
+        }
+
+        // 3. Implicit Grid: Estimate Track Counts
+        const estimate = implicit_grid.compute_grid_size_estimate(explicit_col_count, explicit_row_count, item_placements);
+
+        // 4. Grid Item Placement
+        var cell_occupancy_matrix = CellOccupancyMatrix.with_track_counts_using_allocator(scratch, estimate.columns, estimate.rows);
+        defer cell_occupancy_matrix.deinit();
+
+        try placement.place_grid_items(
+            Tree,
+            scratch,
+            &cell_occupancy_matrix,
+            &items,
+            in_flow_children.items,
+            tree_ref,
+            auto_flow,
+            align_items,
+            justify_items,
+            item_placements);
+
+        // Extract track counts from previous step (auto-placement can expand the number of tracks)
+        final_col_counts_value = cell_occupancy_matrix.track_counts(.horizontal).*;
+        final_row_counts_value = cell_occupancy_matrix.track_counts(.vertical).*;
+
+        // 5. Initialize Tracks
+        try explicit_grid.initialize_grid_tracks(&columns, scratch, final_col_counts_value, node_style, .horizontal, explicit_cols.auto_repetitions, &cell_occupancy_matrix, column_has_items);
+        try explicit_grid.initialize_grid_tracks(&rows, scratch, final_row_counts_value, node_style, .vertical, explicit_rows.auto_repetitions, &cell_occupancy_matrix, row_has_items);
+    }
 
     // 6. Track Sizing
 
@@ -534,7 +607,7 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
 
     // Determine if the grid has any baseline aligned items
     var has_baseline_aligned_item = false;
-    for (items.items) |item| {
+    for (items.items) |*item| {
         if (item.participates_in_baseline_alignment()) {
             has_baseline_aligned_item = true;
             break;
@@ -559,11 +632,11 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
         columns.items,
         rows.items,
         items.items,
-        estimate_track_max_definite(Tree),
+        .max_definite,
         has_baseline_aligned_item,
-            &sort_scratch);
+        &sort_scratch);
     var initial_column_sum: f32 = 0;
-    for (columns.items) |track| initial_column_sum += track.base_size;
+    for (columns.items) |*track| initial_column_sum += track.base_size;
     if (inner_node_size.width == null) inner_node_size.width = initial_column_sum;
 
     // If only the container's width has been requested then row sizing can be
@@ -594,11 +667,11 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
         rows.items,
         columns.items,
         items.items,
-        estimate_track_base_size(Tree),
+        .base_size,
         false, // TODO: Support baseline alignment in the vertical axis
-            &sort_scratch);
+        &sort_scratch);
     var initial_row_sum: f32 = 0;
-    for (rows.items) |track| initial_row_sum += track.base_size;
+    for (rows.items) |*track| initial_row_sum += track.base_size;
 
     // 6. Compute container size
     const resolved_style_size = geometry.Size(?f32){
@@ -665,7 +738,7 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
     if (!rerun_column_sizing) {
         for (items.items) |*item| {
             if (!item.crosses_intrinsic_column) continue;
-            const grid_area_size = item.grid_area_size(Tree, .inline_axis, columns.items, rows.items, inner_node_size, estimate_track_base_size(Tree), tree_ref);
+            const grid_area_size = item.grid_area_size(.inline_axis, columns.items, rows.items, inner_node_size, .base_size);
             const available_space = grid_area_size.with(.inline_axis, null);
             const new_min_content_contribution = item.min_content_contribution(Tree, .inline_axis, tree_ref, grid_area_size, available_space);
 
@@ -726,7 +799,7 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
             columns.items,
             rows.items,
             items.items,
-            estimate_track_base_size(Tree),
+            .base_size,
             has_baseline_aligned_item,
             &sort_scratch);
 
@@ -736,7 +809,7 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
         if (!rerun_row_sizing) {
             for (items.items) |*item| {
                 if (!item.crosses_intrinsic_row) continue;
-                const grid_area_size = item.grid_area_size(Tree, .block, rows.items, columns.items, inner_node_size, estimate_track_base_size(Tree), tree_ref);
+                const grid_area_size = item.grid_area_size(.block, rows.items, columns.items, inner_node_size, .base_size);
                 const available_space = grid_area_size.with(.block, null);
                 const new_min_content_contribution = item.min_content_contribution(Tree, .block, tree_ref, grid_area_size, available_space);
 
@@ -769,7 +842,7 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
             rows.items,
             columns.items,
             items.items,
-            estimate_track_base_size(Tree),
+            .base_size,
             false, // TODO: Support baseline alignment in the vertical axis
             &sort_scratch);
     }
@@ -913,7 +986,7 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
         // `DetailedGridInfo.items` is indexed by the item's position in document
         // order among the grid's in-flow items, which is the order `items` is built
         // in (`source_order` is the full child index and may have gaps).
-        for (items.items, 0..) |item, item_index| {
+        for (items.items, 0..) |*item, item_index| {
             item_infos[item_index] = .{
                 .row_start = @intCast(item.row_indexes.start / 2 + 1),
                 .row_end = @intCast(item.row_indexes.end / 2 + 1),

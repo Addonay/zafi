@@ -14,7 +14,7 @@ tree type.
 
 | | |
 | --- | --- |
-| Layout behavior | Passes all 6,696 generated layout fixtures at Taffy v0.16.0 (`497de49c`) |
+| Layout behavior | Passes all 6,800 generated layout fixtures at Taffy v0.16.1 (`d0ab9cf7`) |
 | Zig | 0.17.0 or newer |
 | Dependencies | none (optional `serde.zig` for Taffy-compatible JSON) |
 | CSS value parsing | Same results as Taffy's `parse` feature on a 17,126-case differential corpus |
@@ -22,7 +22,7 @@ tree type.
 
 ## Performance
 
-Measured against Taffy v0.16.0 (`497de49c`) on a Ryzen 5 5625U. Zig 0.17.1
+Measured against Taffy v0.16.1 (`d0ab9cf7`) on a Ryzen 5 5625U. Zig 0.17.1
 used ReleaseFast, and Rust 1.100 used `opt-level=3` with LTO. Both targeted the
 native CPU, used the system allocator, and measured peak live bytes. Timings are
 the best of 24 interleaved runs on one logical CPU. Ratios are zafi / Taffy.
@@ -30,16 +30,16 @@ Lower is better.
 
 | scenario | time | memory |
 | --- | --- | --- |
-| rebuild a 1000-item flex row every frame | 1.07x | 0.81x |
-| relayout a 50x50 auto grid after restyling one cell | 1.24x | 0.76x |
-| flex row, 1000 items | 1.01x | 0.81x |
-| wrapping flex, 500 items | 1.04x | 1.00x |
-| 50-deep nested blocks | 1.13x | 0.38x |
-| block layout avoiding floats, 128 independent sections | 0.95x | 0.49x |
-| nested flex > grid > block | 1.05x | 0.99x |
-| 50x50 fixed grid, fresh tree | 1.05x | 0.76x |
-| create a 10,000-node tree | 0.37x | 0.46x |
-| **geometric mean** | **0.945x** | **0.682x** |
+| rebuild a 1000-item flex row every frame | **0.82x** | **0.81x** |
+| relayout a 50x50 auto grid after restyling one cell | **0.63x** | **0.70x** |
+| flex row, 1000 items | **0.78x** | **0.80x** |
+| wrapping flex, 500 items | **0.82x** | **0.99x** |
+| 50-deep nested blocks | **0.79x** | **0.34x** |
+| block layout avoiding floats, 128 independent sections | **0.86x** | **0.46x** |
+| nested flex > grid > block | **0.85x** | **0.91x** |
+| 50x50 fixed grid, fresh tree | **0.65x** | **0.70x** |
+| create a 10,000-node tree | **0.24x** | **0.47x** |
+| **geometric mean** | **0.679x** | **0.650x** |
 
 A node takes 880 bytes (Taffy: about 1.3 KB): grid-only style properties
 and rarely used per-node data are stored out of line, only for the nodes
@@ -97,7 +97,14 @@ pub fn main() !void {
 
 Text and other content are measured by the host: pass a measure function to
 `compute_layout_with_measure` and attach per-node context with the tree's
-context APIs.
+context APIs. See `examples/` for full ports of every Taffy example (flexbox,
+grid holy grail, nested layouts, text/image measurement, custom `LayoutTree`
+implementations, and stateful text-layout integration), runnable via:
+
+```sh
+zig build examples                 # build and run all examples
+zig build example-grid_holy_grail  # run a single example
+```
 
 ### Using your own tree
 
@@ -219,6 +226,7 @@ The wire format matches Taffy's Rust `serde` output.
 ```sh
 zig build test                 # unit tests
 zig build test -Dserde=true    # plus JSON wire-format tests
+zig build examples             # build and run all examples
 ```
 
 ## License
