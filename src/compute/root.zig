@@ -449,7 +449,7 @@ pub fn compute_hidden_layout(comptime Tree: type, tree_ref: *Tree, node_id: Node
     return layout.LayoutOutput.hidden;
 }
 
-fn taffyRound(value: f32) f32 {
+inline fn taffyRound(value: f32) f32 {
     // Taffy's `util/sys.rs::round`: ties go toward +infinity, unlike Zig @round.
     return @floor(value + 0.5);
 }
@@ -468,34 +468,42 @@ pub fn round_layout_inner(comptime Tree: type, tree_ref: *Tree, node_id: NodeId,
     const parent_y = cumulative_y;
     const absolute_x = cumulative_x + unrounded.location.x;
     const absolute_y = cumulative_y + unrounded.location.y;
+    const round_parent_x = taffyRound(parent_x);
+    const round_parent_y = taffyRound(parent_y);
+    const round_abs_x = taffyRound(absolute_x);
+    const round_abs_y = taffyRound(absolute_y);
+    const abs_right = absolute_x + unrounded.size.width;
+    const abs_bottom = absolute_y + unrounded.size.height;
+    const round_abs_right = taffyRound(abs_right);
+    const round_abs_bottom = taffyRound(abs_bottom);
     var rounded = unrounded;
-    rounded.location.x = taffyRound(absolute_x) - taffyRound(parent_x);
-    rounded.location.y = taffyRound(absolute_y) - taffyRound(parent_y);
-    rounded.size.width = taffyRound(absolute_x + unrounded.size.width) - taffyRound(absolute_x);
-    rounded.size.height = taffyRound(absolute_y + unrounded.size.height) - taffyRound(absolute_y);
-    rounded.border.left = taffyRound(absolute_x + unrounded.border.left) - taffyRound(absolute_x);
-    rounded.border.right = taffyRound(absolute_x + unrounded.size.width) - taffyRound(absolute_x + unrounded.size.width - unrounded.border.right);
-    rounded.border.top = taffyRound(absolute_y + unrounded.border.top) - taffyRound(absolute_y);
-    rounded.border.bottom = taffyRound(absolute_y + unrounded.size.height) - taffyRound(absolute_y + unrounded.size.height - unrounded.border.bottom);
-    rounded.padding.left = taffyRound(absolute_x + unrounded.padding.left) - taffyRound(absolute_x);
-    rounded.padding.right = taffyRound(absolute_x + unrounded.size.width) - taffyRound(absolute_x + unrounded.size.width - unrounded.padding.right);
-    rounded.padding.top = taffyRound(absolute_y + unrounded.padding.top) - taffyRound(absolute_y);
-    rounded.padding.bottom = taffyRound(absolute_y + unrounded.size.height) - taffyRound(absolute_y + unrounded.size.height - unrounded.padding.bottom);
+    rounded.location.x = round_abs_x - round_parent_x;
+    rounded.location.y = round_abs_y - round_parent_y;
+    rounded.size.width = round_abs_right - round_abs_x;
+    rounded.size.height = round_abs_bottom - round_abs_y;
+    rounded.border.left = taffyRound(absolute_x + unrounded.border.left) - round_abs_x;
+    rounded.border.right = round_abs_right - taffyRound(abs_right - unrounded.border.right);
+    rounded.border.top = taffyRound(absolute_y + unrounded.border.top) - round_abs_y;
+    rounded.border.bottom = round_abs_bottom - taffyRound(abs_bottom - unrounded.border.bottom);
+    rounded.padding.left = taffyRound(absolute_x + unrounded.padding.left) - round_abs_x;
+    rounded.padding.right = round_abs_right - taffyRound(abs_right - unrounded.padding.right);
+    rounded.padding.top = taffyRound(absolute_y + unrounded.padding.top) - round_abs_y;
+    rounded.padding.bottom = round_abs_bottom - taffyRound(abs_bottom - unrounded.padding.bottom);
     {
         // Round each edge in absolute coordinates; a zero result keeps its edge's
         // sign so left/top stay -0.0 (re-packing restores right/bottom reversal).
         const r = unrounded.scrollable_overflow_rect.rect();
         const roundEdge = struct {
-            fn call(offset: f32, edge: f32) f32 {
-                const value = taffyRound(offset + edge) - taffyRound(offset);
+            inline fn call(offset: f32, round_offset: f32, edge: f32) f32 {
+                const value = taffyRound(offset + edge) - round_offset;
                 return if (value == 0) std.math.copysign(value, edge) else value;
             }
         }.call;
         rounded.scrollable_overflow_rect = layout.ScrollableOverflow.new(.{
-            .left = roundEdge(absolute_x, r.left),
-            .right = roundEdge(absolute_x, r.right),
-            .top = roundEdge(absolute_y, r.top),
-            .bottom = roundEdge(absolute_y, r.bottom),
+            .left = roundEdge(absolute_x, round_abs_x, r.left),
+            .right = roundEdge(absolute_x, round_abs_x, r.right),
+            .top = roundEdge(absolute_y, round_abs_y, r.top),
+            .bottom = roundEdge(absolute_y, round_abs_y, r.bottom),
         }, unrounded.scrollable_overflow_rect.is_reversed());
     }
     rounded.scrollbar_size.width = taffyRound(unrounded.scrollbar_size.width);

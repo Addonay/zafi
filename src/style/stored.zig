@@ -116,6 +116,14 @@ pub const StoredStyle = struct {
         return self.set(allocator, value);
     }
 
+    fn copyCore(noalias dst: *Core, noalias src: *const Style) void {
+        inline for (@typeInfo(Core).@"struct".field_names) |name| @field(dst, name) = @field(src, name);
+    }
+
+    fn copyGrid(noalias dst: *Grid, noalias src: *const Style) void {
+        inline for (@typeInfo(Grid).@"struct".field_names) |name| @field(dst, name) = @field(src, name);
+    }
+
     /// Replace the stored style with `value`, reusing the grid allocation.
     /// On failure the stored style is unchanged.
     pub inline fn set(noalias self: *StoredStyle, allocator: std.mem.Allocator, noalias value: *const Style) std.mem.Allocator.Error!void {
@@ -128,10 +136,10 @@ pub const StoredStyle = struct {
         } else {
             @branchHint(.unlikely);
             const g = self.grid orelse try allocator.create(Grid);
-            inline for (@typeInfo(Grid).@"struct".field_names) |name| @field(g, name) = @field(value, name);
+            copyGrid(g, value);
             self.grid = g;
         }
-        inline for (@typeInfo(Core).@"struct".field_names) |name| @field(self.core, name) = @field(value, name);
+        copyCore(&self.core, value);
     }
 
     /// The full `Style` this stores.

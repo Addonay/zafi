@@ -25,32 +25,79 @@ pub const SizeMeasureFunc = *const fn (
 const F32Size = geometry.Size(f32);
 const OptionalSize = geometry.Size(?f32);
 
+const zero_length_bits: u64 = style.compact_length.CompactLength.length(0).bits;
+
+inline fn rectIsAllZero(r: geometry.Rect(style.dimension.LengthPercentage)) bool {
+    return ((r.left.value.bits ^ zero_length_bits) |
+        (r.right.value.bits ^ zero_length_bits) |
+        (r.top.value.bits ^ zero_length_bits) |
+        (r.bottom.value.bits ^ zero_length_bits)) == 0;
+}
+
 /// Compute a leaf's output from a Taffy-style input and a size callback.
-pub fn compute_leaf_layout(
+pub inline fn compute_leaf_layout(
     inputs: layout.LayoutInput,
     node_style: anytype,
     context: ?*anyopaque,
     measure_function: ?SizeMeasureFunc,
 ) layout.LayoutOutput {
-    return computeLeafLayout(inputs, style.view.of(node_style), context, measure_function);
+    return computeLeafLayout(inputs, style.view.of(node_style), context, measure_function, true);
 }
 
-fn computeLeafLayout(
+/// Specialised leaf layout when no measure callback is installed (common case).
+pub fn compute_leaf_layout_unmeasured(
+    inputs: layout.LayoutInput,
+    node_style: anytype,
+) layout.LayoutOutput {
+    return computeLeafLayout(inputs, style.view.of(node_style), null, null, false);
+}
+
+inline fn computeLeafLayout(
     inputs: layout.LayoutInput,
     node_style: anytype,
     context: ?*anyopaque,
     measure_function: ?SizeMeasureFunc,
+    comptime has_measure: bool,
 ) layout.LayoutOutput {
     const known_dimensions = inputs.known_dimensions;
     const parent_size = inputs.parent_size;
+    const raw_padding = node_style.get(.padding);
+    const raw_border = node_style.get(.border);
+    const pb_zero = rectIsAllZero(raw_padding) and rectIsAllZero(raw_border);
+
+    // Fast path for unmeasured content-sized leaves with zero padding/border
+    // (hits both measure and final-layout passes for flex items).
+    if (comptime !has_measure) {
+        if (inputs.sizing_mode == .content_size and pb_zero) {
+            const overflow = node_style.get(.overflow);
+            const is_scroll_container = overflow.x.is_scroll_container() or overflow.y.is_scroll_container();
+            const is_rtl = node_style.get(.direction) == .rtl;
+            if (!is_scroll_container and !is_rtl) {
+                const clamped_w = math.f32_max(known_dimensions.width orelse 0, 0);
+                const clamped_h = math.f32_max(known_dimensions.height orelse 0, 0);
+                const collapses = node_style.is_block() and
+                    !node_style.get(.position).is_out_of_flow() and
+                    !node_style.get(.contain).establishes_independent_formatting_context() and
+                    clamped_h == 0;
+                return .{
+                    .size = .{ .width = clamped_w, .height = clamped_h },
+                    .scrollable_overflow_rect = .ZERO,
+                    .baselines = .none,
+                    .top_margin = .zero,
+                    .bottom_margin = .zero,
+                    .margins_can_collapse_through = collapses,
+                };
+            }
+        }
+    }
 
     // Both horizontal and vertical percentage padding/borders resolve against
     // the container's inline size (i.e. width), per CSS.
-    const padding = resolveLengthEdges(node_style.get(.padding), parent_size.width);
-    const border = resolveLengthEdges(node_style.get(.border), parent_size.width);
-    const padding_border = addRect(padding, border);
-    const pb_sum = F32Size{ .width = padding_border.horizontal_axis_sum(), .height = padding_border.vertical_axis_sum() };
-    const box_sizing_adjustment = if (node_style.get(.box_sizing) == .content_box) pb_sum else F32Size{ .width = 0, .height = 0 };
+    const padding = if (pb_zero) geometry.RECT_F32_ZERO else resolveLengthEdges(raw_padding, parent_size.width);
+    const border = if (pb_zero) geometry.RECT_F32_ZERO else resolveLengthEdges(raw_border, parent_size.width);
+    const padding_border = if (pb_zero) geometry.RECT_F32_ZERO else addRect(padding, border);
+    const pb_sum = if (pb_zero) F32Size{ .width = 0, .height = 0 } else F32Size{ .width = padding_border.horizontal_axis_sum(), .height = padding_border.vertical_axis_sum() };
+    const box_sizing_adjustment = if (!pb_zero and node_style.get(.box_sizing) == .content_box) pb_sum else F32Size{ .width = 0, .height = 0 };
 
     // Resolve preferred/min/max sizes. In ContentSize mode size styles are ignored.
     var node_size: OptionalSize = undefined;
@@ -109,17 +156,18 @@ fn computeLeafLayout(
         }
     }
 
-    const content_inset_sum = F32Size{ .width = content_box_inset.horizontal_axis_sum(), .height = content_box_inset.vertical_axis_sum() };
-    const available_space = geometry.Size(AvailableSpace){
-        .width = availableForAxis(known_dimensions.width, node_size.width, inputs.available_space.width, node_min_size.width, node_max_size.width, content_inset_sum.width),
-        .height = availableForAxis(known_dimensions.height, node_size.height, inputs.available_space.height, node_min_size.height, node_max_size.height, content_inset_sum.height),
-    };
-
-    const measure_known = if (inputs.run_mode == .compute_size) known_dimensions else OptionalSize{ .width = null, .height = null };
-    const measured_size = if (measure_function) |function|
-        function(context, measure_known, available_space)
-    else
-        F32Size{ .width = 0, .height = 0 };
+    const measured_size: F32Size = if (comptime has_measure) blk: {
+        if (measure_function) |function| {
+            const content_inset_sum = F32Size{ .width = content_box_inset.horizontal_axis_sum(), .height = content_box_inset.vertical_axis_sum() };
+            const available_space = geometry.Size(AvailableSpace){
+                .width = availableForAxis(known_dimensions.width, node_size.width, inputs.available_space.width, node_min_size.width, node_max_size.width, content_inset_sum.width),
+                .height = availableForAxis(known_dimensions.height, node_size.height, inputs.available_space.height, node_min_size.height, node_max_size.height, content_inset_sum.height),
+            };
+            const measure_known = if (inputs.run_mode == .compute_size) known_dimensions else OptionalSize{ .width = null, .height = null };
+            break :blk function(context, measure_known, available_space);
+        }
+        break :blk .{ .width = 0, .height = 0 };
+    } else .{ .width = 0, .height = 0 };
 
     var base_size: OptionalSize = optionalOr(known_dimensions, node_size);
     if (base_size.width == null) base_size.width = measured_size.width + content_box_inset.horizontal_axis_sum();
