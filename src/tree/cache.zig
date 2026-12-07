@@ -238,7 +238,19 @@ pub const Cache = struct {
         return self.valid & (@as(u16, 1) << @intCast(index)) != 0;
     }
 
-    pub fn get(self: *Cache, input: layout.LayoutInput) ?layout.LayoutOutput {
+    pub inline fn get(self: *Cache, input: layout.LayoutInput) ?layout.LayoutOutput {
+        if (self.empty) return null;
+        if (input.run_mode == .perform_layout) {
+            if (!self.isValid(final_slot)) return null;
+        } else if (input.run_mode == .compute_size) {
+            if ((self.valid & ((@as(u16, 1) << max_entries) - 1)) == 0) return null;
+        } else {
+            return null;
+        }
+        return self.getNonEmpty(input);
+    }
+
+    fn getNonEmpty(self: *Cache, input: layout.LayoutInput) ?layout.LayoutOutput {
         if (input.run_mode == .perform_hidden_layout) return null;
         if (!self.mode.eql(CacheMode.from(input))) return null;
         const full = cache_key(input);
@@ -252,17 +264,20 @@ pub const Cache = struct {
             {
                 return self.final_output.expand();
             },
-            .compute_size => for (0..max_entries) |index| {
-                if (!self.isValid(index)) continue;
-                const entry = self.flagsAt(index);
-                // The full parent size must match (Taffy compares only its
-                // width, which reuses sizes that depend on the parent's height).
-                if (self.measure_keys[index].eql(key) and
-                    @as(u2, @truncate(entry)) == definite and
-                    axisServes(@truncate(entry >> 2), full.axis))
-                {
-                    self.recently_used_entries |= @as(u16, 1) << @intCast(index);
-                    return layout.LayoutOutput.from_outer_size(self.measure_sizes[index]);
+            .compute_size => {
+                var mask: u16 = self.valid & ((@as(u16, 1) << max_entries) - 1);
+                while (mask != 0) : (mask &= mask - 1) {
+                    const index: usize = @ctz(mask);
+                    const entry = self.flagsAt(index);
+                    // The full parent size must match (Taffy compares only its
+                    // width, which reuses sizes that depend on the parent's height).
+                    if (self.measure_keys[index].eql(key) and
+                        @as(u2, @truncate(entry)) == definite and
+                        axisServes(@truncate(entry >> 2), full.axis))
+                    {
+                        self.recently_used_entries |= @as(u16, 1) << @intCast(index);
+                        return layout.LayoutOutput.from_outer_size(self.measure_sizes[index]);
+                    }
                 }
             },
             .perform_hidden_layout => {},
@@ -294,9 +309,10 @@ pub const Cache = struct {
                 // margin-collapse metadata cannot be reconstructed from it.
                 if (output.margins_can_collapse_through or !margin_is_zero(output.top_margin) or !margin_is_zero(output.bottom_margin)) return;
                 self.empty = false;
-                for (0..max_entries) |index| {
-                    if (self.isValid(index) and
-                        self.measure_keys[index].eql(key) and
+                var mask: u16 = self.valid & ((@as(u16, 1) << max_entries) - 1);
+                while (mask != 0) : (mask &= mask - 1) {
+                    const index: usize = @ctz(mask);
+                    if (self.measure_keys[index].eql(key) and
                         self.flagsAt(index) == flags)
                     {
                         self.measure_sizes[index] = output.size;

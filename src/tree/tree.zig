@@ -88,6 +88,90 @@ pub fn TreeResult(comptime T: type) type {
     return TreeError!T;
 }
 
+/// Compact child list storing up to two `NodeId`s inline in the same 24 bytes
+/// as `std.ArrayList(NodeId)`. Single- and two-child containers (common in block
+/// chains and wrapper divs) avoid a heap allocation and pointer indirection.
+pub const InlineChildren = struct {
+    pub const inline_cap = 2;
+
+    len: u32 = 0,
+    /// 0 means stored inline in `storage.inline_buf`; > 0 means heap-allocated
+    /// `storage.heap[0..cap]`.
+    cap: u32 = 0,
+    storage: extern union {
+        inline_buf: [inline_cap]NodeId,
+        heap: [*]NodeId,
+    } = .{ .inline_buf = undefined },
+
+    pub const empty: InlineChildren = .{};
+
+    pub inline fn slice(self: *const InlineChildren) []const NodeId {
+        const ptr: [*]const NodeId = if (self.cap == 0) &self.storage.inline_buf else self.storage.heap;
+        return ptr[0..self.len];
+    }
+
+    pub inline fn sliceMut(self: *InlineChildren) []NodeId {
+        const ptr: [*]NodeId = if (self.cap == 0) &self.storage.inline_buf else self.storage.heap;
+        return ptr[0..self.len];
+    }
+
+    pub fn ensureTotalCapacity(self: *InlineChildren, allocator: std.mem.Allocator, new_cap: usize) error{OutOfMemory}!void {
+        const current_cap: usize = if (self.cap == 0) inline_cap else self.cap;
+        if (new_cap <= current_cap) return;
+        const target_cap: usize = @max(new_cap, @max(4, current_cap * 2));
+        if (self.cap == 0) {
+            const mem = try allocator.alloc(NodeId, target_cap);
+            @memcpy(mem[0..self.len], self.storage.inline_buf[0..self.len]);
+            self.storage = .{ .heap = mem.ptr };
+            self.cap = @intCast(mem.len);
+        } else {
+            const old = self.storage.heap[0..self.cap];
+            const mem = try allocator.realloc(old, target_cap);
+            self.storage = .{ .heap = mem.ptr };
+            self.cap = @intCast(mem.len);
+        }
+    }
+
+    pub inline fn appendAssumeCapacity(self: *InlineChildren, item: NodeId) void {
+        const ptr: [*]NodeId = if (self.cap == 0) &self.storage.inline_buf else self.storage.heap;
+        ptr[self.len] = item;
+        self.len += 1;
+    }
+
+    pub fn insertAssumeCapacity(self: *InlineChildren, index: usize, item: NodeId) void {
+        const ptr: [*]NodeId = if (self.cap == 0) &self.storage.inline_buf else self.storage.heap;
+        var i: usize = self.len;
+        while (i > index) : (i -= 1) ptr[i] = ptr[i - 1];
+        ptr[index] = item;
+        self.len += 1;
+    }
+
+    pub fn orderedRemove(self: *InlineChildren, index: usize) NodeId {
+        const s = self.sliceMut();
+        const removed = s[index];
+        var i: usize = index;
+        while (i + 1 < s.len) : (i += 1) s[i] = s[i + 1];
+        self.len -= 1;
+        return removed;
+    }
+
+    pub inline fn clearRetainingCapacity(self: *InlineChildren) void {
+        self.len = 0;
+    }
+
+    pub fn clearAndFree(self: *InlineChildren, allocator: std.mem.Allocator) void {
+        if (self.cap != 0) {
+            allocator.free(self.storage.heap[0..self.cap]);
+            self.cap = 0;
+        }
+        self.len = 0;
+    }
+
+    pub fn deinit(self: *InlineChildren, allocator: std.mem.Allocator) void {
+        self.clearAndFree(allocator);
+    }
+};
+
 pub const NodeData = struct {
     /// Generation counter of the slot currently holding this node. `NodeId`s
     /// carry the generation they were created with; a mismatch means the id is
@@ -101,7 +185,7 @@ pub const NodeData = struct {
     style: style.StoredStyle,
     unrounded_layout: layout.Layout = .{},
     final_layout: layout.Layout = .{},
-    children: std.ArrayList(NodeId),
+    children: InlineChildren = .empty,
     parent: ?NodeId = null,
     cache: cache.Cache = .{},
     /// Rarely used per-node data, allocated on first use (see `NodeExtra`).
@@ -223,8 +307,13 @@ pub const NodeStore = struct {
         self.slots.shrinkAndFree(self.allocator, self.slots.items.len);
     }
 
+    fn growSlots(self: *NodeStore) !void {
+        @branchHint(.cold);
+        try self.slots.ensureTotalCapacityPrecise(self.allocator, @max(8, self.slots.capacity + self.slots.capacity / 2));
+    }
+
     /// Take a slot for a new node, recycling a free one when available.
-    fn acquire(self: *NodeStore) !u32 {
+    inline fn acquire(self: *NodeStore) !u32 {
         if (self.free.pop()) |index| return index;
         if (self.len > node.max_index) return error.NodeIdExhausted;
         const index = self.len;
@@ -232,7 +321,7 @@ pub const NodeStore = struct {
         // smaller factor costs little time and wastes less memory than
         // doubling (Rust's `Vec`).
         if (self.slots.items.len == self.slots.capacity) {
-            try self.slots.ensureTotalCapacityPrecise(self.allocator, @max(8, self.slots.capacity + self.slots.capacity / 2));
+            try self.growSlots();
         }
         // New slot memory is undefined; start it at generation 0 so the first
         // `NodeId` minted for it is well defined.
@@ -256,12 +345,12 @@ pub const NodeStore = struct {
 
     /// In-place leaf construction: write the new node directly into its slot
     /// instead of building a ~1.2 KB temporary and copying it.
-    pub fn appendLeaf(self: *NodeStore, value: style.Style) !NodeId {
+    pub inline fn appendLeaf(noalias self: *NodeStore, noalias value: *const style.Style) !NodeId {
         const index = try self.acquire();
         const node_data = self.at(index);
         // Written in place (no 500-byte temporaries); on failure nothing is
         // allocated and the slot goes back to the free list.
-        node_data.style.initInPlace(self.allocator, &value) catch |err| {
+        node_data.style.initInPlace(self.allocator, value) catch |err| {
             // Leave a dead, safely deinit-able slot (a fresh slot's memory is
             // undefined) and offer it for reuse.
             node_data.children = .empty;
@@ -336,6 +425,9 @@ pub const Tree = struct {
     /// computes (the algorithms call back through `compute_child_layout`)
     /// cannot invalidate temporaries the outer pass is still using.
     in_layout_pass: bool = false,
+    /// True once any cache entry has been written on this tree since init/clear.
+    /// Before then every node's cache is already empty, so `mark_dirty` is a no-op.
+    has_cached_entries: bool = false,
     /// Re-entrancy guard for the measure callback. Rust's exclusive borrow of
     /// the tree makes mutation-from-measure unrepresentable; Zig does not, so
     /// the tree refuses it explicitly rather than corrupting the active pass.
@@ -389,17 +481,17 @@ pub const Tree = struct {
     /// invalidated by the next top-level layout pass, `reset_scratch`, `clear`
     /// or `deinit`. Never store an escaping pointer/reference in it.
     /// The current top of the scratch stack (see `scratch_release`).
-    pub fn scratch_mark(self: *Tree) ScratchStack.Mark {
+    pub inline fn scratch_mark(self: *Tree) ScratchStack.Mark {
         return self.scratch.mark();
     }
 
     /// Pop every scratch allocation made since `mark`; nothing allocated
     /// after it may be referenced afterwards.
-    pub fn scratch_release(self: *Tree, mark: ScratchStack.Mark) void {
+    pub inline fn scratch_release(self: *Tree, mark: ScratchStack.Mark) void {
         self.scratch.release(mark);
     }
 
-    pub fn scratch_allocator(self: *Tree) std.mem.Allocator {
+    pub inline fn scratch_allocator(self: *Tree) std.mem.Allocator {
         return self.scratch.allocator();
     }
 
@@ -437,22 +529,29 @@ pub const Tree = struct {
     /// stops resolving: each slot's generation is bumped, so a widget that kept
     /// an old id cannot edit or remove an unrelated node created afterwards.
     pub fn clear(self: *Tree) void {
-        var index: u32 = 0;
-        while (index < self.nodes.len) : (index += 1) {
+        self.nodes.free.ensureTotalCapacity(self.allocator, self.nodes.len) catch {};
+        // Push freed slots in descending order so the LIFO free list hands them
+        // back out sequentially (0, 1, 2, ...) on the next rebuild pass.
+        var index: u32 = self.nodes.len;
+        while (index > 0) {
+            index -= 1;
             const slot = self.nodes.at(index);
             if (!slot.alive) continue;
             slot.deinit(self.allocator);
             slot.alive = false;
             slot.generation +%= 1;
             // On allocation failure the slot is just not recycled.
-            self.nodes.free.append(self.allocator, index) catch {};
+            if (slot.generation != 0) {
+                self.nodes.free.append(self.allocator, index) catch {};
+            }
             self.nodes.live_count -= 1;
         }
+        self.has_cached_entries = false;
         self.reset_scratch();
     }
 
-    pub fn new_leaf(self: *Tree, value: style.Style) !NodeId {
-        return try self.nodes.appendLeaf(value);
+    pub inline fn new_leaf(self: *Tree, value: style.Style) !NodeId {
+        return try self.nodes.appendLeaf(&value);
     }
 
     /// Create a measured leaf, corresponding to Taffy's
@@ -495,7 +594,7 @@ pub const Tree = struct {
             if (child.visit_mark == epoch) return error.DuplicateChild;
             child.visit_mark = epoch;
             // A childless node cannot be an ancestor of anything but itself.
-            if (!parent_is_root and child.children.items.len != 0 and self.isAncestor(child_id, parent_id)) return error.Cycle;
+            if (!parent_is_root and child.children.len != 0 and self.isAncestor(child_id, parent_id)) return error.Cycle;
         }
         return child_list;
     }
@@ -517,7 +616,7 @@ pub const Tree = struct {
     /// that clearing the destination cannot destroy the input we are about to
     /// read. The returned slice is owned by the mutation arena.
     fn snapshotIfAliased(self: *Tree, parent_node: *NodeData, child_list: []const NodeId) ![]const NodeId {
-        const destination = parent_node.children.items;
+        const destination = parent_node.children.slice();
         if (destination.len == 0 or child_list.len == 0) return child_list;
         const lo = @intFromPtr(destination.ptr);
         const hi = lo + destination.len * @sizeOf(NodeId);
@@ -549,13 +648,13 @@ pub const Tree = struct {
         try parent_node.children.ensureTotalCapacity(self.allocator, source.len);
 
         // Phase 4: commit.
-        for (parent_node.children.items) |old_child| {
+        for (parent_node.children.slice()) |old_child| {
             if (self.get_node_mut(old_child)) |old| old.parent = null;
         }
         parent_node.children.clearRetainingCapacity();
         for (source) |child_id| {
             const child = self.get_node_mut(child_id) orelse unreachable; // validated in phase 1
-            try self.detach_from_parent(child_id, child.parent, parent_id);
+            if (child.parent != null) try self.detach_from_parent(child_id, child.parent, parent_id);
             child.parent = parent_id;
             parent_node.children.appendAssumeCapacity(child_id);
         }
@@ -563,14 +662,14 @@ pub const Tree = struct {
     }
 
     pub fn add_child(self: *Tree, parent_id: NodeId, child: NodeId) !void {
-        self.beginMutation();
-        _ = try self.validateChildList(parent_id, &.{child});
         const parent_node = self.get_node_mut(parent_id) orelse return error.InvalidParentNode;
         const child_node = self.get_node_mut(child) orelse return error.InvalidChildNode;
+        if (child == parent_id) return error.Cycle;
+        if (parent_node.parent != null and child_node.children.len != 0 and self.isAncestor(child, parent_id)) return error.Cycle;
         // Reserve first so a failure leaves the graph untouched. Re-adding an
         // existing child moves it to the end rather than creating a second edge.
-        try parent_node.children.ensureTotalCapacity(self.allocator, parent_node.children.items.len + 1);
-        try self.detach_from_parent(child, child_node.parent, parent_id);
+        try parent_node.children.ensureTotalCapacity(self.allocator, @as(usize, parent_node.children.len) + 1);
+        if (child_node.parent != null) try self.detach_from_parent(child, child_node.parent, parent_id);
         parent_node.children.appendAssumeCapacity(child);
         child_node.parent = parent_id;
         self.mark_dirty(parent_id);
@@ -585,15 +684,16 @@ pub const Tree = struct {
         // the node currently sits before it.
         var target = index;
         if (child_node.parent == parent_id) {
+            const existing = parent_node.children.slice();
             var current_index: usize = 0;
-            while (current_index < parent_node.children.items.len) : (current_index += 1) {
-                if (parent_node.children.items[current_index] == child) break;
+            while (current_index < existing.len) : (current_index += 1) {
+                if (existing[current_index] == child) break;
             }
             if (current_index < target) target -= 1;
         }
-        if (index > parent_node.children.items.len) return error.ChildIndexOutOfBounds;
-        try parent_node.children.ensureTotalCapacity(self.allocator, parent_node.children.items.len + 1);
-        try self.detach_from_parent(child, child_node.parent, parent_id);
+        if (index > parent_node.children.len) return error.ChildIndexOutOfBounds;
+        try parent_node.children.ensureTotalCapacity(self.allocator, @as(usize, parent_node.children.len) + 1);
+        if (child_node.parent != null) try self.detach_from_parent(child, child_node.parent, parent_id);
         parent_node.children.insertAssumeCapacity(target, child);
         child_node.parent = parent_id;
         self.mark_dirty(parent_id);
@@ -601,7 +701,7 @@ pub const Tree = struct {
 
     pub fn remove_child(self: *Tree, parent_id: NodeId, child: NodeId) !NodeId {
         const parent_node = self.get_node_mut(parent_id) orelse return error.InvalidParentNode;
-        for (parent_node.children.items, 0..) |child_id, index| {
+        for (parent_node.children.slice(), 0..) |child_id, index| {
             if (child_id == child) {
                 _ = parent_node.children.orderedRemove(index);
                 if (self.get_node_mut(child)) |child_node| child_node.parent = null;
@@ -620,7 +720,7 @@ pub const Tree = struct {
     pub fn remove_children_range(self: *Tree, parent_id: NodeId, start: usize, end: usize) !void {
         if (start > end) return error.ChildIndexOutOfBounds;
         const parent_node = self.get_node_mut(parent_id) orelse return error.InvalidParentNode;
-        if (end > parent_node.children.items.len) return error.ChildIndexOutOfBounds;
+        if (end > parent_node.children.len) return error.ChildIndexOutOfBounds;
         var index = end;
         while (index > start) {
             index -= 1;
@@ -634,34 +734,34 @@ pub const Tree = struct {
         self.beginMutation();
         _ = try self.validateChildList(parent_id, &.{child});
         const parent_node = self.get_node_mut(parent_id) orelse return error.InvalidParentNode;
-        if (index >= parent_node.children.items.len) return error.ChildIndexOutOfBounds;
+        if (index >= parent_node.children.len) return error.ChildIndexOutOfBounds;
         const child_node = self.get_node_mut(child) orelse return error.InvalidChildNode;
-        const old_child = parent_node.children.items[index];
+        const old_child = parent_node.children.slice()[index];
         // Replacing a child with itself changes nothing.
         if (old_child == child) return old_child;
         var target = index;
         if (child_node.parent == parent_id) {
             // A sibling moves into the slot: drop its old edge, which shifts the
             // slot down when it sat before it.
-            const from = std.mem.indexOfScalar(NodeId, parent_node.children.items, child).?;
+            const from = std.mem.indexOfScalar(NodeId, parent_node.children.slice(), child).?;
             _ = parent_node.children.orderedRemove(from);
             if (from < target) target -= 1;
         } else {
-            try self.detach_from_parent(child, child_node.parent, parent_id);
+            if (child_node.parent != null) try self.detach_from_parent(child, child_node.parent, parent_id);
         }
-        parent_node.children.items[target] = child;
+        parent_node.children.sliceMut()[target] = child;
         child_node.parent = parent_id;
         if (self.get_node_mut(old_child)) |old| old.parent = null;
         self.mark_dirty(parent_id);
         return old_child;
     }
 
-    pub fn child_count(self: *const Tree, parent_id: NodeId) !usize {
-        return (self.get_node(parent_id) orelse return error.InvalidParentNode).children.items.len;
+    pub inline fn child_count(self: *const Tree, parent_id: NodeId) !usize {
+        return (self.get_node(parent_id) orelse return error.InvalidParentNode).children.len;
     }
 
     pub fn child_at(self: *const Tree, parent_id: NodeId, index: usize) !NodeId {
-        const child_list = (self.get_node(parent_id) orelse return error.InvalidParentNode).children.items;
+        const child_list = (self.get_node(parent_id) orelse return error.InvalidParentNode).children.slice();
         if (index >= child_list.len) return error.ChildIndexOutOfBounds;
         return child_list[index];
     }
@@ -670,7 +770,7 @@ pub const Tree = struct {
         return self.child_at(parent_id, index);
     }
 
-    pub fn child_ids(self: *const Tree, parent_id: NodeId) ![]const NodeId {
+    pub inline fn child_ids(self: *const Tree, parent_id: NodeId) ![]const NodeId {
         return self.children(parent_id);
     }
 
@@ -682,8 +782,8 @@ pub const Tree = struct {
     /// any mutation of this node's children. Use `childrenOwned` when the slice
     /// must outlive the call, or pass it straight back to `setChildren`, which is
     /// alias-safe.
-    pub fn children(self: *const Tree, parent_id: NodeId) ![]const NodeId {
-        return (self.get_node(parent_id) orelse return error.InvalidParentNode).children.items;
+    pub inline fn children(self: *const Tree, parent_id: NodeId) ![]const NodeId {
+        return (self.get_node(parent_id) orelse return error.InvalidParentNode).children.slice();
     }
 
     /// Owned copy of the child list, allocated from `allocator`.
@@ -756,7 +856,7 @@ pub const Tree = struct {
     }
 
     /// Clear any recorded detailed layout information for `id`.
-    pub fn clear_detailed_layout_info(self: *Tree, id: NodeId) void {
+    pub inline fn clear_detailed_layout_info(self: *Tree, id: NodeId) void {
         if (self.get_node_mut(id)) |node_data| freeDetailedInfo(node_data, self.allocator);
     }
 
@@ -771,16 +871,16 @@ pub const Tree = struct {
         extra.detailed_info_deinit = deinit_fn;
     }
 
-    pub fn unrounded_layout(self: *const Tree, id: NodeId) !layout.Layout {
+    pub inline fn unrounded_layout(self: *const Tree, id: NodeId) !layout.Layout {
         return (self.get_node(id) orelse return error.InvalidInputNode).unrounded_layout;
     }
 
-    pub fn set_unrounded_layout(self: *Tree, id: NodeId, value: layout.Layout) !void {
+    pub inline fn set_unrounded_layout(self: *Tree, id: NodeId, value: layout.Layout) !void {
         const node_data = self.get_node_mut(id) orelse return error.InvalidInputNode;
         node_data.unrounded_layout = value;
     }
 
-    pub fn set_final_layout(self: *Tree, id: NodeId, value: layout.Layout) !void {
+    pub inline fn set_final_layout(self: *Tree, id: NodeId, value: layout.Layout) !void {
         const node_data = self.get_node_mut(id) orelse return error.InvalidInputNode;
         node_data.final_layout = value;
     }
@@ -789,7 +889,7 @@ pub const Tree = struct {
     // Cache and invalidation
     // ---------------------------------------------------------------------
 
-    pub fn cache_get(self: *Tree, id: NodeId, input: *const layout.LayoutInput) ?layout.LayoutOutput {
+    pub inline fn cache_get(self: *Tree, id: NodeId, input: *const layout.LayoutInput) ?layout.LayoutOutput {
         const node_data = self.get_node_mut(id) orelse return null;
         var output = node_data.cache.get(input.*) orelse return null;
         if (input.run_mode == .perform_layout and node_data.oofCandidates().len != 0) {
@@ -801,12 +901,12 @@ pub const Tree = struct {
         return output;
     }
 
-    pub fn cache_float_coupled(self: *Tree, id: NodeId) bool {
+    pub inline fn cache_float_coupled(self: *Tree, id: NodeId) bool {
         const node_data = self.get_node(id) orelse return true;
         return node_data.cache_float_coupled;
     }
 
-    pub fn set_cache_float_coupled(self: *Tree, id: NodeId, value: bool) void {
+    pub inline fn set_cache_float_coupled(self: *Tree, id: NodeId, value: bool) void {
         if (self.get_node_mut(id)) |node_data| node_data.cache_float_coupled = value;
     }
 
@@ -814,15 +914,18 @@ pub const Tree = struct {
     /// out-of-flow candidates cannot be copied: silently leaving the node
     /// uncached would let its ancestors cache, breaking "an empty cache implies
     /// empty ancestor caches" and so later invalidation.
-    pub fn cache_store(self: *Tree, id: NodeId, input: *const layout.LayoutInput, output: layout.LayoutOutput) error{OutOfMemory}!void {
+    pub inline fn cache_store(self: *Tree, id: NodeId, input: *const layout.LayoutInput, output: layout.LayoutOutput) error{OutOfMemory}!void {
         const node_data = self.get_node_mut(id) orelse return;
+        self.has_cached_entries = true;
         if (input.run_mode == .perform_layout) {
             // Keep the final layout's candidates alongside it, or fail the layout.
             const candidates = output.oof_candidates.items;
             if (candidates.len == 0) {
                 if (node_data.extra) |extra| {
-                    self.allocator.free(extra.cached_oof_candidates);
-                    extra.cached_oof_candidates = &.{};
+                    if (extra.cached_oof_candidates.len != 0) {
+                        self.allocator.free(extra.cached_oof_candidates);
+                        extra.cached_oof_candidates = &.{};
+                    }
                 }
             } else {
                 const extra = node_data.extraOrCreate(self.allocator) catch |err| {
@@ -852,15 +955,18 @@ pub const Tree = struct {
 
     /// Invalidate every node's cached layout.
     pub fn mark_all_dirty(self: *Tree) void {
+        if (!self.has_cached_entries) return;
         var index: u32 = 0;
         while (index < self.nodes.len) : (index += 1) {
             const node_data = self.nodes.at(index);
             if (node_data.alive) _ = node_data.cache.clear();
         }
+        self.has_cached_entries = false;
     }
 
     /// Invalidate `id` and every ancestor up to the root.
     pub fn mark_dirty(self: *Tree, id: NodeId) void {
+        if (!self.has_cached_entries) return;
         var current: ?NodeId = id;
         while (current) |current_id| {
             const node_data = self.get_node_mut(current_id) orelse break;
@@ -995,7 +1101,7 @@ pub const Tree = struct {
     ///
     /// Non-optional: the algorithms only ask about ids they walked to.
     /// The algorithms read it through `style.view.View(style.StoredStyle)`.
-    pub fn get_style(self: *const Tree, id: NodeId) *const style.StoredStyle {
+    pub inline fn get_style(self: *const Tree, id: NodeId) *const style.StoredStyle {
         const node_data = self.get_node(id) orelse @panic("get_style: invalid or stale NodeId");
         return &node_data.style;
     }
@@ -1003,7 +1109,7 @@ pub const Tree = struct {
     /// Drop the recorded out-of-flow child list. Called once per `perform_layout`
     /// pass before the node re-records it, so a previous run's list cannot
     /// persist.
-    pub fn clear_hoisted_children(self: *Tree, id: NodeId) !void {
+    pub inline fn clear_hoisted_children(self: *Tree, id: NodeId) !void {
         if (self.get_node_mut(id)) |node_data| {
             if (node_data.extra) |extra| extra.hoisted_children.clearRetainingCapacity();
         }
@@ -1018,16 +1124,16 @@ pub const Tree = struct {
     }
 
     /// Whether `id` is an out-of-flow (`absolute`/`fixed`) box generating content.
-    pub fn is_out_of_flow(self: *const Tree, id: NodeId) bool {
+    pub inline fn is_out_of_flow(self: *const Tree, id: NodeId) bool {
         const node_data = self.get_node(id) orelse return false;
         return node_data.style.get(.position).is_out_of_flow() and node_data.style.get(.display) != .none;
     }
 
-    pub fn hoisted_child_count(self: *const Tree, id: NodeId) !usize {
+    pub inline fn hoisted_child_count(self: *const Tree, id: NodeId) !usize {
         return (self.get_node(id) orelse return error.InvalidParentNode).hoistedChildren().len;
     }
 
-    pub fn get_hoisted_child_id(self: *const Tree, id: NodeId, index: usize) !NodeId {
+    pub inline fn get_hoisted_child_id(self: *const Tree, id: NodeId, index: usize) !NodeId {
         return (self.get_node(id) orelse return error.InvalidParentNode).hoistedChildren()[index];
     }
 
@@ -1056,25 +1162,24 @@ pub const Tree = struct {
 
     /// Lay out a childless node, invoking the installed measure callback if the
     /// caller supplied one via `compute_layout_with_measure`.
-    pub fn compute_leaf_layout(self: *Tree, id: NodeId, input: layout.LayoutInput) !layout.LayoutOutput {
+    pub inline fn compute_leaf_layout(self: *Tree, id: NodeId, input: layout.LayoutInput) !layout.LayoutOutput {
         const node_data = self.get_node(id) orelse return error.InvalidInputNode;
         const measure = self.measure_function;
         // Rust's exclusive borrow of the tree makes mutation-from-measure
         // unrepresentable; Zig does not, so refuse it rather than corrupt the
         // pass in progress.
         if (measure != null) {
+            @branchHint(.unlikely);
             if (self.in_measure_callback) return error.InvalidInputNode;
             self.in_measure_callback = true;
             defer self.in_measure_callback = false;
-        }
-        const context = if (node_data.has_context) node_data.context else null;
-        // `MeasureFunc` receives a full `Style`: materialise one for measured
-        // leaves only.
-        if (measure != null) {
+            const context = if (node_data.has_context) node_data.context else null;
+            // `MeasureFunc` receives a full `Style`: materialise one for measured
+            // leaves only.
             const full = node_data.style.toStyle();
             return compute.leaf_layout_with_measure(id, input, &full, context, measure);
         }
-        return compute.leaf_layout_with_measure(id, input, &node_data.style, context, null);
+        return compute.leaf.compute_leaf_layout_unmeasured(input, &node_data.style);
     }
 
     pub fn compute_child_layout(self: *Tree, id: NodeId, input: layout.LayoutInput) !layout.LayoutOutput {
@@ -1179,9 +1284,10 @@ pub const Tree = struct {
         const old_parent = node_data.parent;
         if (old_parent) |parent_id| {
             if (self.get_node_mut(parent_id)) |parent_node| {
+                const siblings = parent_node.children.slice();
                 var index: usize = 0;
-                while (index < parent_node.children.items.len) : (index += 1) {
-                    if (parent_node.children.items[index] == id) {
+                while (index < siblings.len) : (index += 1) {
+                    if (siblings[index] == id) {
                         _ = parent_node.children.orderedRemove(index);
                         break;
                     }
@@ -1189,7 +1295,7 @@ pub const Tree = struct {
                 self.mark_dirty(parent_id);
             }
         }
-        for (node_data.children.items) |child_id| {
+        for (node_data.children.slice()) |child_id| {
             if (self.get_node_mut(child_id)) |child| child.parent = null;
         }
         node_data.parent = null;
@@ -1251,9 +1357,10 @@ pub const Tree = struct {
         _ = new_parent;
         const old_parent_id = old_parent orelse return;
         const old_parent_node = self.get_node_mut(old_parent_id) orelse return error.InvalidParentNode;
+        const siblings = old_parent_node.children.slice();
         var index: usize = 0;
-        while (index < old_parent_node.children.items.len) : (index += 1) {
-            if (old_parent_node.children.items[index] == child_id) {
+        while (index < siblings.len) : (index += 1) {
+            if (siblings[index] == child_id) {
                 _ = old_parent_node.children.orderedRemove(index);
                 self.mark_dirty(old_parent_id);
                 return;
@@ -1262,7 +1369,7 @@ pub const Tree = struct {
     }
 
     /// Resolve a `NodeId` to its slot, rejecting stale and out-of-range ids.
-    fn get_node(self: *const Tree, id: NodeId) ?*const NodeData {
+    inline fn get_node(self: *const Tree, id: NodeId) ?*const NodeData {
         const index = node.indexOf(id);
         if (index >= self.nodes.len) return null;
         const node_data = self.nodes.atConst(index);
@@ -1271,7 +1378,7 @@ pub const Tree = struct {
         return node_data;
     }
 
-    fn get_node_mut(self: *Tree, id: NodeId) ?*NodeData {
+    inline fn get_node_mut(self: *Tree, id: NodeId) ?*NodeData {
         const index = node.indexOf(id);
         if (index >= self.nodes.len) return null;
         const node_data = self.nodes.at(index);
@@ -2390,4 +2497,45 @@ test "taffy#1440: row flex container ignores percentage heights against an indef
     try t.compute_layout(root, upstream_avail.max_content);
     try testing.expectEqual(@as(f32, 100), (try t.layout_of(row_flex)).size.height);
     try testing.expectEqual(@as(f32, 100), (try t.layout_of(pct)).size.height);
+}
+
+test "InlineChildren preserves semantics across inline and heap storage" {
+    const testing = std.testing;
+    var t = Tree.init(testing.allocator);
+    defer t.deinit();
+
+    const p = try t.new_leaf(.{});
+    const a = try t.new_leaf(.{});
+    const b = try t.new_leaf(.{});
+    const c = try t.new_leaf(.{});
+    const d = try t.new_leaf(.{});
+
+    // Inline storage (0 -> 1 -> 2 children) with alias-safe set_children.
+    try t.add_child(p, a);
+    try t.add_child(p, b);
+    try testing.expectEqualSlices(NodeId, &.{ a, b }, try t.children(p));
+    try t.set_children(p, try t.children(p));
+    try testing.expectEqualSlices(NodeId, &.{ a, b }, try t.children(p));
+
+    // Promote from inline to heap (3 -> 4 children).
+    try t.add_child(p, c);
+    try t.insert_child_at_index(p, 1, d);
+    try testing.expectEqualSlices(NodeId, &.{ a, d, b, c }, try t.children(p));
+
+    // Alias-safe set_children on heap storage and mutations.
+    try t.set_children(p, try t.children(p));
+    _ = try t.remove_child(p, d);
+    _ = try t.replace_child_at_index(p, 1, d);
+    try testing.expectEqualSlices(NodeId, &.{ a, d, c }, try t.children(p));
+
+    try t.remove_children_range(p, 1, 3);
+    try testing.expectEqualSlices(NodeId, &.{a}, try t.children(p));
+
+    // Verify clear + rebuild recycles slots in order and invalidates old ids.
+    t.clear();
+    try testing.expectError(error.InvalidParentNode, t.children(p));
+    const p2 = try t.new_leaf(.{});
+    const x = try t.new_leaf(.{});
+    try t.add_child(p2, x);
+    try testing.expectEqualSlices(NodeId, &.{x}, try t.children(p2));
 }

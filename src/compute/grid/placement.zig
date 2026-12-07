@@ -177,14 +177,24 @@ pub fn place_grid_items(
     }
 }
 
-pub fn resolve_child_placement(
+pub const auto_axis_placement: AxisPlacement = .{
+    .horizontal = .{ .start = .auto, .end = .auto },
+    .vertical = .{ .start = .auto, .end = .auto },
+};
+
+pub inline fn resolve_child_placement(
     named_line_resolver: *const NamedLineResolver,
     child_style: anytype,
     explicit_col_count: u16,
     explicit_row_count: u16,
 ) AxisPlacement {
-    const resolved_h = named_line_resolver.resolve_column_names(child_style.get(.grid_column));
-    const resolved_v = named_line_resolver.resolve_row_names(child_style.get(.grid_row));
+    const col = child_style.get(.grid_column);
+    const row = child_style.get(.grid_row);
+    if (col.start == .auto and col.end == .auto and row.start == .auto and row.end == .auto) {
+        return auto_axis_placement;
+    }
+    const resolved_h = named_line_resolver.resolve_column_names(col);
+    const resolved_v = named_line_resolver.resolve_row_names(row);
     return .{
         .horizontal = .{
             .start = grid.into_origin_zero_placement(resolved_h.start, explicit_col_count),
@@ -350,7 +360,7 @@ fn clamp_span_to_limited_grid(span: geometry.Line(OriginZeroLine)) geometry.Line
 
 /// Record the grid item in both the CellOccupancyMatrix and the GridItems list
 /// once a definite placement has been determined.
-fn record_grid_placement(
+inline fn record_grid_placement(
     matrix: *CellOccupancyMatrix,
     items: *std.ArrayList(GridItem),
     allocator: std.mem.Allocator,
@@ -364,6 +374,7 @@ fn record_grid_placement(
     secondary_span_unclamped: geometry.Line(OriginZeroLine),
     placement_type: CellOccupancyState,
 ) !void {
+    _ = allocator;
     // Clamp placements into the limited grid to prevent arithmetic overflow when
     // growing the implicit grid (https://www.w3.org/TR/css-grid-1/#overlarge-grids)
     const primary_span = clamp_span_to_limited_grid(primary_span_unclamped);
@@ -372,12 +383,11 @@ fn record_grid_placement(
     // Mark area of grid as occupied
     matrix.mark_area_as(primary_axis, primary_span, secondary_span, placement_type);
 
-    // Create grid item
+    // Create grid item directly in its pre-reserved slot (no 424-byte stack temporary).
     const col_span = if (primary_axis == .horizontal) primary_span else secondary_span;
     const row_span = if (primary_axis == .horizontal) secondary_span else primary_span;
-    // Construct the (large) item directly in its slot rather than on the stack.
-    const slot = try items.addOne(allocator);
-    slot.* = GridItem.new_with_placement_style_and_order(
+    const slot = items.addOneAssumeCapacity();
+    slot.initInPlace(
         node,
         col_span,
         row_span,

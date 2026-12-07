@@ -21,13 +21,35 @@ const LayoutTree = @import("../../../tree/interfaces.zig").LayoutTree;
 pub const OriginZeroLine = coordinates.OriginZeroLine;
 pub const GridTrack = grid_track.GridTrack;
 
-/// A function that computes an estimate of an other-axis track's size.
-/// Mirrors Taffy's `EstimateFunction: Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>`.
-///
-/// Parameterised by the tree type so the same estimate function can be used with
-/// any `LayoutTree` implementation.
-pub fn TrackSizeEstimateFn(comptime Tree: type) type {
-    return *const fn (GridTrack, ?f32, *Tree) ?f32;
+/// Comptime selector for the other-axis track size estimate passed into track
+/// sizing (replaces a runtime function pointer per track in inner loops).
+pub const TrackSizeEstimateMode = enum {
+    max_definite,
+    base_size,
+
+    pub inline fn estimate(comptime self: TrackSizeEstimateMode, track: *const GridTrack, parent_size: ?f32) ?f32 {
+        return switch (self) {
+            .max_definite => track.max_track_sizing_function.definite_value(parent_size),
+            .base_size => track.base_size,
+        };
+    }
+};
+
+const zero_length_bits: u64 = style.compact_length.CompactLength.length(0).bits;
+const auto_lpa_bits: u64 = style.compact_length.CompactLength.auto().bits;
+
+inline fn lpRectIsZero(r: geometry.Rect(style.dimension.LengthPercentage)) bool {
+    return ((r.left.value.bits ^ zero_length_bits) |
+        (r.right.value.bits ^ zero_length_bits) |
+        (r.top.value.bits ^ zero_length_bits) |
+        (r.bottom.value.bits ^ zero_length_bits)) == 0;
+}
+
+inline fn lpaRectIsZero(r: geometry.Rect(style.dimension.LengthPercentageAuto)) bool {
+    return ((r.left.value.bits ^ zero_length_bits) |
+        (r.right.value.bits ^ zero_length_bits) |
+        (r.top.value.bits ^ zero_length_bits) |
+        (r.bottom.value.bits ^ zero_length_bits)) == 0;
 }
 
 pub const TrackRange = struct { start: usize, end: usize };
@@ -95,6 +117,14 @@ pub const GridItem = struct {
     /// border, margin) is a `calc()` value. The hot sizing methods are
     /// specialised on it so calc-free items run calc-free code.
     has_calc: bool = false,
+    /// True when all four margins are literal `0px` (used to skip margin
+    /// resolution when `baseline_shim == 0`).
+    has_zero_margins: bool = false,
+    /// True when both width and height are fixed `px` lengths, min/max sizes
+    /// are `auto`, padding/border are `0px`, and `aspect_ratio == null`.
+    /// `known_dimensions` and `minimum_contribution` then reduce to a direct
+    /// load of `size`.
+    fixed_border_box_size: bool = false,
 
     /// The item's definite row-start and row-end as indexes into the GridTrackVec
     row_indexes: geometry.Line(u16),
@@ -130,6 +160,74 @@ pub const GridItem = struct {
     /// to the container's border box).
     oof_candidates: tree_layout.OofCandidates = .empty,
 
+    pub inline fn initInPlace(
+        self: *GridItem,
+        node: NodeId,
+        col_span: geometry.Line(OriginZeroLine),
+        row_span: geometry.Line(OriginZeroLine),
+        item_style: anytype,
+        parent_align_items: style.alignment.AlignItems,
+        parent_justify_items: style.alignment.AlignItems,
+        source_order: u16,
+    ) void {
+        const size_val = item_style.get(.size);
+        const min_val = item_style.get(.min_size);
+        const max_val = item_style.get(.max_size);
+        const padding_val = item_style.get(.padding);
+        const border_val = item_style.get(.border);
+        const margin_val = item_style.get(.margin);
+        const ar_val = item_style.get(.aspect_ratio);
+        const pb_zero = lpRectIsZero(padding_val) and lpRectIsZero(border_val);
+        const min_max_auto = ((min_val.width.value.bits ^ auto_lpa_bits) |
+            (min_val.height.value.bits ^ auto_lpa_bits) |
+            (max_val.width.value.bits ^ auto_lpa_bits) |
+            (max_val.height.value.bits ^ auto_lpa_bits)) == 0;
+        const both_px = size_val.width.value.tag() == .length and size_val.height.value.tag() == .length;
+
+        self.node = node;
+        self.source_order = source_order;
+        self.row = row_span;
+        self.column = col_span;
+        self.is_compressible_replaced = item_style.is_compressible_replaced();
+        self.is_replaced = item_style.is_replaced();
+        self.overflow = item_style.get(.overflow);
+        self.box_sizing = item_style.get(.box_sizing);
+        self.size = size_val;
+        self.min_size = min_val;
+        self.max_size = max_val;
+        self.aspect_ratio = ar_val;
+        self.padding = padding_val;
+        self.border = border_val;
+        self.margin = margin_val;
+        self.align_self = item_style.get(.align_self) orelse parent_align_items;
+        self.justify_self = item_style.get(.justify_self) orelse parent_justify_items;
+        self.baseline = null;
+        self.baseline_shim = 0;
+        self.has_calc = style.compact_length.CompactLength.any_calc(.{
+            size_val.width.value,     size_val.height.value,     min_val.width.value, min_val.height.value,
+            max_val.width.value,      max_val.height.value,      padding_val.left.value, padding_val.right.value,
+            padding_val.top.value,    padding_val.bottom.value,  border_val.left.value,  border_val.right.value,
+            border_val.top.value,     border_val.bottom.value,   margin_val.left.value,  margin_val.right.value,
+            margin_val.top.value,     margin_val.bottom.value,
+        });
+        self.has_zero_margins = lpaRectIsZero(margin_val);
+        self.fixed_border_box_size = both_px and min_max_auto and pb_zero and ar_val == null;
+        self.row_indexes = .{ .start = 0, .end = 0 };
+        self.column_indexes = .{ .start = 0, .end = 0 };
+        self.crosses_flexible_row = false;
+        self.crosses_flexible_column = false;
+        self.crosses_intrinsic_row = false;
+        self.crosses_intrinsic_column = false;
+        self.grid_area_size_cache = null;
+        self.known_dimensions_cache = null;
+        self.min_content_contribution_cache = .{ .width = null, .height = null };
+        self.minimum_contribution_cache = .{ .width = null, .height = null };
+        self.max_content_contribution_cache = .{ .width = null, .height = null };
+        self.y_position = 0;
+        self.height = 0;
+        self.oof_candidates = .empty;
+    }
+
     pub fn new_with_placement_style_and_order(
         node: NodeId,
         col_span: geometry.Line(OriginZeroLine),
@@ -138,65 +236,46 @@ pub const GridItem = struct {
         parent_align_items: style.alignment.AlignItems,
         parent_justify_items: style.alignment.AlignItems,
         source_order: u16) GridItem {
-        return .{
-            .node = node,
-            .source_order = source_order,
-            .row = row_span,
-            .column = col_span,
-            .is_compressible_replaced = item_style.is_compressible_replaced(),
-            .is_replaced = item_style.is_replaced(),
-            .overflow = item_style.get(.overflow),
-            .box_sizing = item_style.get(.box_sizing),
-            .size = item_style.get(.size),
-            .min_size = item_style.get(.min_size),
-            .max_size = item_style.get(.max_size),
-            .aspect_ratio = item_style.get(.aspect_ratio),
-            .padding = item_style.get(.padding),
-            .border = item_style.get(.border),
-            .margin = item_style.get(.margin),
-            .align_self = item_style.get(.align_self) orelse parent_align_items,
-            .justify_self = item_style.get(.justify_self) orelse parent_justify_items,
-            .has_calc = box_lengths_have_calc(item_style),
-            .row_indexes = .{ .start = 0, .end = 0 }, // Properly initialised later
-            .column_indexes = .{ .start = 0, .end = 0 }, // Properly initialised later
-        };
+        var result: GridItem = undefined;
+        result.initInPlace(node, col_span, row_span, item_style, parent_align_items, parent_justify_items, source_order);
+        return result;
     }
 
     /// Whether the item has an auto margin in the block axis
-    pub fn has_auto_block_margin(self: GridItem) bool {
+    pub inline fn has_auto_block_margin(self: *const GridItem) bool {
         return self.margin.top.is_auto() or self.margin.bottom.is_auto();
     }
 
     /// Whether the item's block size depends on the size of its row(s), creating a cyclic
     /// dependency with baseline alignment.
-    pub fn has_cyclic_block_size_dependency(self: GridItem) bool {
+    pub inline fn has_cyclic_block_size_dependency(self: *const GridItem) bool {
         return self.size.height.into_raw().uses_percentage() and (self.crosses_intrinsic_row or self.crosses_flexible_row);
     }
 
     /// Returns true if the item participates in baseline alignment.
-    pub fn participates_in_baseline_alignment(self: GridItem) bool {
+    pub inline fn participates_in_baseline_alignment(self: *const GridItem) bool {
         return self.align_self.keyword == .baseline and !self.has_auto_block_margin() and !self.has_cyclic_block_size_dependency();
     }
 
     /// This item's placement in the specified axis in OriginZero coordinates
-    pub fn placement(self: GridItem, axis: geometry.AbstractAxis) geometry.Line(OriginZeroLine) {
+    pub inline fn placement(self: *const GridItem, axis: geometry.AbstractAxis) geometry.Line(OriginZeroLine) {
         return if (axis == .block) self.row else self.column;
     }
 
     /// This item's placement in the specified axis as GridTrackVec indices
-    pub fn placement_indexes(self: GridItem, axis: geometry.AbstractAxis) geometry.Line(u16) {
+    pub inline fn placement_indexes(self: *const GridItem, axis: geometry.AbstractAxis) geometry.Line(u16) {
         return if (axis == .block) self.row_indexes else self.column_indexes;
     }
 
     /// A range indexing into the GridTrackVec in the specified axis covering
     /// all the tracks that this item spans, excluding the bounding lines.
-    pub fn track_range_excluding_lines(self: GridItem, axis: geometry.AbstractAxis) TrackRange {
+    pub inline fn track_range_excluding_lines(self: *const GridItem, axis: geometry.AbstractAxis) TrackRange {
         const indexes = self.placement_indexes(axis);
         return .{ .start = @as(usize, indexes.start) + 1, .end = @as(usize, indexes.end) };
     }
 
     /// Whether any track spanned by this item in the specified axis satisfies `predicate`
-    pub fn spans_track_matching(self: GridItem, axis: geometry.AbstractAxis, axis_tracks: []const GridTrack, predicate: *const fn (GridTrack) bool) bool {
+    pub fn spans_track_matching(self: *const GridItem, axis: geometry.AbstractAxis, axis_tracks: []const GridTrack, predicate: *const fn (GridTrack) bool) bool {
         const range = self.track_range_excluding_lines(axis);
         if (range.end > axis_tracks.len or range.start >= range.end) return false;
         for (axis_tracks[range.start..range.end]) |track| {
@@ -206,30 +285,30 @@ pub const GridItem = struct {
     }
 
     /// The number of tracks that this item spans in the specified axis
-    pub fn span(self: GridItem, axis: geometry.AbstractAxis) u16 {
+    pub inline fn span(self: *const GridItem, axis: geometry.AbstractAxis) u16 {
         const placement_value = self.placement(axis);
         return coordinates.line_origin_zero_span(placement_value);
     }
 
     /// Whether the item crosses a flexible track in the specified axis
-    pub fn crosses_flexible_track(self: GridItem, axis: geometry.AbstractAxis) bool {
+    pub inline fn crosses_flexible_track(self: *const GridItem, axis: geometry.AbstractAxis) bool {
         return if (axis == .inline_axis) self.crosses_flexible_column else self.crosses_flexible_row;
     }
 
     /// Whether the item crosses an intrinsic track in the specified axis
-    pub fn crosses_intrinsic_track(self: GridItem, axis: geometry.AbstractAxis) bool {
+    pub inline fn crosses_intrinsic_track(self: *const GridItem, axis: geometry.AbstractAxis) bool {
         return if (axis == .inline_axis) self.crosses_intrinsic_column else self.crosses_intrinsic_row;
     }
 
     /// The upper limit used to calculate an item's limited min-/max-content
     /// contribution: the sum of the fixed max track sizing functions of the
     /// spanned tracks, or null if any spanned track is not fixed.
-    pub fn spanned_track_limit(self: GridItem, axis: geometry.AbstractAxis, axis_tracks: []const GridTrack, axis_parent_size: ?f32) ?f32 {
+    pub fn spanned_track_limit(self: *const GridItem, axis: geometry.AbstractAxis, axis_tracks: []const GridTrack, axis_parent_size: ?f32) ?f32 {
         const range = self.track_range_excluding_lines(axis);
         if (range.end > axis_tracks.len or range.start >= range.end) return null;
         const spanned_tracks = axis_tracks[range.start..range.end];
         var limit: f32 = 0;
-        for (spanned_tracks) |track| {
+        for (spanned_tracks) |*track| {
             const value = track.max_track_sizing_function.definite_limit(axis_parent_size) orelse return null;
             limit += value;
         }
@@ -237,12 +316,12 @@ pub const GridItem = struct {
     }
 
     /// Similar to `spanned_track_limit`, but excludes FitContent arguments.
-    pub fn spanned_fixed_track_limit(self: GridItem, axis: geometry.AbstractAxis, axis_tracks: []const GridTrack, axis_parent_size: ?f32) ?f32 {
+    pub fn spanned_fixed_track_limit(self: *const GridItem, axis: geometry.AbstractAxis, axis_tracks: []const GridTrack, axis_parent_size: ?f32) ?f32 {
         const range = self.track_range_excluding_lines(axis);
         if (range.end > axis_tracks.len or range.start >= range.end) return null;
         const spanned_tracks = axis_tracks[range.start..range.end];
         var limit: f32 = 0;
-        for (spanned_tracks) |track| {
+        for (spanned_tracks) |*track| {
             const value = track.max_track_sizing_function.definite_value(axis_parent_size) orelse return null;
             limit += value;
         }
@@ -252,7 +331,13 @@ pub const GridItem = struct {
     /// Compute the known_dimensions to be passed to the child sizing functions,
     /// applying stretch alignment so percentage sizes further down the tree_ref
     /// resolve properly.
-    fn known_dimensions(self: *const GridItem, comptime Tree: type, tree_ref: *Tree, area_size: geometry.Size(?f32)) geometry.Size(?f32) {
+    inline fn known_dimensions(self: *const GridItem, comptime Tree: type, tree_ref: *Tree, area_size: geometry.Size(?f32)) geometry.Size(?f32) {
+        if (self.fixed_border_box_size) {
+            return .{
+                .width = math.f32_max(self.size.width.value.value(), 0),
+                .height = math.f32_max(self.size.height.value.value(), 0),
+            };
+        }
         return if (self.has_calc)
             self.known_dimensions_impl(Tree, tree_ref, area_size, true)
         else
@@ -264,23 +349,30 @@ pub const GridItem = struct {
         const margins = self.margins_axis_sums_with(area_size.width, calc);
 
         const aspect_ratio = self.aspect_ratio;
-        const padding = resolve_rect_length_percentage_or_zero(self.padding, area_size.width, calc);
-        const border = resolve_rect_length_percentage_or_zero(self.border, area_size.width, calc);
-        const padding_border_size = padding.add(border).sum_axes();
-        const box_sizing_adjustment = if (self.box_sizing == .content_box) padding_border_size else geometry.F32Size{ .width = 0, .height = 0 };
+        const pb_zero = lpRectIsZero(self.padding) and lpRectIsZero(self.border);
+        const padding_border_size = if (pb_zero)
+            geometry.F32Size{ .width = 0, .height = 0 }
+        else
+            resolve_rect_length_percentage_or_zero(self.padding, area_size.width, calc)
+                .add(resolve_rect_length_percentage_or_zero(self.border, area_size.width, calc))
+                .sum_axes();
+        const box_sizing_adjustment = if (!pb_zero and self.box_sizing == .content_box) padding_border_size else geometry.F32Size{ .width = 0, .height = 0 };
+        const raw_size = resolve_dimension_size(self.size, area_size, calc);
         const inherent_size = maybe_add_size(
-            geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_dimension_size(self.size, area_size, calc), aspect_ratio),
+            if (aspect_ratio != null) geometry.optional_f32_size_maybe_apply_aspect_ratio(raw_size, aspect_ratio) else raw_size,
             box_sizing_adjustment);
+        const raw_min = resolve_lpa_size(self.min_size, area_size, calc);
         const raw_min_size = maybe_add_size(
-            geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_lpa_size(self.min_size, area_size, calc), aspect_ratio),
+            if (aspect_ratio != null) geometry.optional_f32_size_maybe_apply_aspect_ratio(raw_min, aspect_ratio) else raw_min,
             box_sizing_adjustment);
         // The size of the item is floored by its padding and border
         const min_size = geometry.Size(?f32){
             .width = @max(raw_min_size.width orelse padding_border_size.width, padding_border_size.width),
             .height = @max(raw_min_size.height orelse padding_border_size.height, padding_border_size.height),
         };
+        const raw_max = resolve_lpa_size(self.max_size, area_size, calc);
         const max_size = maybe_add_size(
-            geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_lpa_size(self.max_size, area_size, calc), aspect_ratio),
+            if (aspect_ratio != null) geometry.optional_f32_size_maybe_apply_aspect_ratio(raw_max, aspect_ratio) else raw_max,
             box_sizing_adjustment);
 
         const grid_area_minus_item_margins_size = maybe_max_size(
@@ -302,7 +394,8 @@ pub const GridItem = struct {
             }
         }
         // Reapply aspect ratio after stretch and absolute position width adjustments
-        var size = geometry.optional_f32_size_maybe_apply_aspect_ratio(.{ .width = width, .height = inherent_size.height }, aspect_ratio);
+        var size: geometry.Size(?f32) = .{ .width = width, .height = inherent_size.height };
+        if (aspect_ratio != null) size = geometry.optional_f32_size_maybe_apply_aspect_ratio(size, aspect_ratio);
 
         var height = size.height;
         if (height == null) {
@@ -315,7 +408,8 @@ pub const GridItem = struct {
             }
         }
         // Reapply aspect ratio after stretch and absolute position height adjustments
-        size = geometry.optional_f32_size_maybe_apply_aspect_ratio(.{ .width = width, .height = height }, aspect_ratio);
+        size = .{ .width = width, .height = height };
+        if (aspect_ratio != null) size = geometry.optional_f32_size_maybe_apply_aspect_ratio(size, aspect_ratio);
 
         // Clamp size by min and max width/height
         return optional_size_maybe_clamp(size, min_size, max_size);
@@ -324,6 +418,12 @@ pub const GridItem = struct {
     /// `known_dimensions` for the given grid area size, from the cache when the
     /// area size matches. Min- and max-content contributions share it.
     inline fn known_dimensions_cached(self: *GridItem, comptime Tree: type, tree_ref: *Tree, area_size: geometry.Size(?f32)) geometry.Size(?f32) {
+        if (self.fixed_border_box_size) {
+            return .{
+                .width = math.f32_max(self.size.width.value.value(), 0),
+                .height = math.f32_max(self.size.height.value.value(), 0),
+            };
+        }
         if (self.known_dimensions_cache) |entry| {
             if (entry.grid_area_size.width == area_size.width and entry.grid_area_size.height == area_size.height)
                 return entry.known_dimensions;
@@ -335,58 +435,75 @@ pub const GridItem = struct {
 
     /// Returns the grid area's size in the specified axis when every spanned
     /// track has a definite fixed size.
-    pub fn grid_area_size(self: *const GridItem, comptime Tree: type,
+    pub fn grid_area_size(self: *const GridItem,
         axis: geometry.AbstractAxis,
         axis_tracks: []const GridTrack,
         other_axis_tracks: []const GridTrack,
         available_space: geometry.Size(?f32),
-        get_track_size_estimate: TrackSizeEstimateFn(Tree),
-        tree_ref: *Tree) geometry.Size(?f32) {
+        comptime estimate_mode: TrackSizeEstimateMode) geometry.Size(?f32) {
         var size = geometry.Size(?f32){ .width = null, .height = null };
         const axis_range = self.track_range_excluding_lines(axis);
         if (axis_range.end <= axis_tracks.len and axis_range.start < axis_range.end) {
-            var total: f32 = 0;
-            var definite = true;
-            for (axis_tracks[axis_range.start..axis_range.end]) |track| {
-                const min_size = track.min_track_sizing_function.definite_value(available_space.get(axis));
-                const max_size = track.max_track_sizing_function.definite_value(available_space.get(axis));
+            const avail_axis = available_space.get(axis);
+            if (axis_range.end - axis_range.start == 1) {
+                const track = &axis_tracks[axis_range.start];
+                const min_size = track.min_track_sizing_function.definite_value(avail_axis);
+                const max_size = track.max_track_sizing_function.definite_value(avail_axis);
                 if (min_size != null and max_size != null and min_size.? == max_size.?) {
-                    total += track.base_size;
-                } else {
-                    definite = false;
-                    break;
+                    size.set(axis, track.base_size);
                 }
+            } else {
+                var total: f32 = 0;
+                var definite = true;
+                for (axis_tracks[axis_range.start..axis_range.end]) |*track| {
+                    const min_size = track.min_track_sizing_function.definite_value(avail_axis);
+                    const max_size = track.max_track_sizing_function.definite_value(avail_axis);
+                    if (min_size != null and max_size != null and min_size.? == max_size.?) {
+                        total += track.base_size;
+                    } else {
+                        definite = false;
+                        break;
+                    }
+                }
+                if (definite) size.set(axis, total);
             }
-            if (definite) size.set(axis, total);
         }
 
-        const other_range = self.track_range_excluding_lines(axis.other());
+        const other_axis = axis.other();
+        const other_range = self.track_range_excluding_lines(other_axis);
         if (other_range.end <= other_axis_tracks.len and other_range.start < other_range.end) {
-            var total: f32 = 0;
-            var definite = true;
-            for (other_axis_tracks[other_range.start..other_range.end]) |track| {
-                if (get_track_size_estimate(track, available_space.get(axis.other()), tree_ref)) |track_size| {
-                    total += track_size + track.content_alignment_adjustment;
-                } else {
-                    definite = false;
-                    break;
+            const avail_other = available_space.get(other_axis);
+            if (other_range.end - other_range.start == 1) {
+                const track = &other_axis_tracks[other_range.start];
+                if (estimate_mode.estimate(track, avail_other)) |track_size| {
+                    size.set(other_axis, track_size + track.content_alignment_adjustment);
                 }
+            } else {
+                var total: f32 = 0;
+                var definite = true;
+                for (other_axis_tracks[other_range.start..other_range.end]) |*track| {
+                    if (estimate_mode.estimate(track, avail_other)) |track_size| {
+                        total += track_size + track.content_alignment_adjustment;
+                    } else {
+                        definite = false;
+                        break;
+                    }
+                }
+                if (definite) size.set(other_axis, total);
             }
-            if (definite) size.set(axis.other(), total);
         }
         return size;
     }
 
     /// Retrieve the grid area size from the cache or compute it using the passed parameters
-    pub fn grid_area_size_cached(self: *GridItem, comptime Tree: type,
+    pub inline fn grid_area_size_cached(self: *GridItem,
         axis: geometry.AbstractAxis,
         axis_tracks: []const GridTrack,
         other_axis_tracks: []const GridTrack,
         available_space: geometry.Size(?f32),
-        get_track_size_estimate: TrackSizeEstimateFn(Tree),
-        tree_ref: *Tree) geometry.Size(?f32) {
+        comptime estimate_mode: TrackSizeEstimateMode) geometry.Size(?f32) {
         if (self.grid_area_size_cache) |cached| return cached;
-        const result = self.grid_area_size(Tree, axis, axis_tracks, other_axis_tracks, available_space, get_track_size_estimate, tree_ref);
+        const result = self.grid_area_size(axis, axis_tracks, other_axis_tracks, available_space, estimate_mode);
         self.grid_area_size_cache = result;
         return result;
     }
@@ -395,10 +512,12 @@ pub const GridItem = struct {
     /// margins always resolve to zero if the container size is indefinite.
     pub inline fn margins_axis_sums_with_baseline_shims(self: *const GridItem, comptime Tree: type, inner_node_width: ?f32, tree_ref: *Tree) geometry.F32Size {
         _ = tree_ref;
+        if (self.has_zero_margins) return .{ .width = 0, .height = self.baseline_shim };
         return if (self.has_calc) self.margins_axis_sums_with(inner_node_width, true) else self.margins_axis_sums_with(inner_node_width, false);
     }
 
     inline fn margins_axis_sums_with(self: *const GridItem, inner_node_width: ?f32, comptime calc: bool) geometry.F32Size {
+        if (self.has_zero_margins) return .{ .width = 0, .height = self.baseline_shim };
         // `auto` margins resolve to zero here.
         const left = self.margin.left.value.resolve_or_with(0, 0, calc);
         const right = self.margin.right.value.resolve_or_with(0, 0, calc);
@@ -417,6 +536,7 @@ pub const GridItem = struct {
         tree_ref: *Tree,
         grid_area_size_value: geometry.Size(?f32),
         available_space: geometry.Size(?f32)) f32 {
+        if (self.fixed_border_box_size) return math.f32_max(self.size.get(axis).value.value(), 0);
         const known = self.known_dimensions_cached(Tree, tree_ref, grid_area_size_value);
         // A size already known in the measured axis is the contribution: no need to call into the child.
         if (known.get(axis)) |size| return size;
@@ -432,11 +552,16 @@ pub const GridItem = struct {
     }
 
     /// Retrieve the item's min content contribution from the cache or compute it
-    pub fn min_content_contribution_cached(self: *GridItem, comptime Tree: type,
+    pub inline fn min_content_contribution_cached(self: *GridItem, comptime Tree: type,
         axis: geometry.AbstractAxis,
         tree_ref: *Tree,
         grid_area_size_value: geometry.Size(?f32),
         available_space: geometry.Size(?f32)) f32 {
+        if (self.fixed_border_box_size) {
+            const size = math.f32_max(self.size.get(axis).value.value(), 0);
+            self.min_content_contribution_cache.set(axis, size);
+            return size;
+        }
         if (self.min_content_contribution_cache.get(axis)) |cached| return cached;
         const size = self.min_content_contribution(Tree, axis, tree_ref, grid_area_size_value, available_space);
         self.min_content_contribution_cache.set(axis, size);
@@ -449,6 +574,7 @@ pub const GridItem = struct {
         tree_ref: *Tree,
         grid_area_size_value: geometry.Size(?f32),
         available_space: geometry.Size(?f32)) f32 {
+        if (self.fixed_border_box_size) return math.f32_max(self.size.get(axis).value.value(), 0);
         const known = self.known_dimensions_cached(Tree, tree_ref, grid_area_size_value);
         // A size already known in the measured axis is the contribution: no need to call into the child.
         if (known.get(axis)) |size| return size;
@@ -464,11 +590,12 @@ pub const GridItem = struct {
     }
 
     /// Retrieve the item's max content contribution from the cache or compute it
-    pub fn max_content_contribution_cached(self: *GridItem, comptime Tree: type,
+    pub inline fn max_content_contribution_cached(self: *GridItem, comptime Tree: type,
         axis: geometry.AbstractAxis,
         tree_ref: *Tree,
         grid_area_size_value: geometry.Size(?f32),
         available_space: geometry.Size(?f32)) f32 {
+        if (self.fixed_border_box_size) return math.f32_max(self.size.get(axis).value.value(), 0);
         if (self.max_content_contribution_cache.get(axis)) |cached| return cached;
         const size = self.max_content_contribution(Tree, axis, tree_ref, grid_area_size_value, available_space);
         self.max_content_contribution_cache.set(axis, size);
@@ -520,6 +647,7 @@ pub const GridItem = struct {
         axis_tracks: []const GridTrack,
         grid_area_size_value: geometry.Size(?f32),
         inner_node_size: geometry.Size(?f32)) f32 {
+        if (self.fixed_border_box_size) return self.size.get(axis).value.value();
         return if (self.has_calc)
             self.minimum_contribution_impl(Tree, tree_ref, axis, axis_tracks, grid_area_size_value, inner_node_size, true)
         else
@@ -610,12 +738,13 @@ pub const GridItem = struct {
     }
 
     /// Retrieve the item's minimum contribution from the cache or compute it
-    pub fn minimum_contribution_cached(self: *GridItem, comptime Tree: type,
+    pub inline fn minimum_contribution_cached(self: *GridItem, comptime Tree: type,
         tree_ref: *Tree,
         axis: geometry.AbstractAxis,
         axis_tracks: []const GridTrack,
         grid_area_size_value: geometry.Size(?f32),
         inner_node_size: geometry.Size(?f32)) f32 {
+        if (self.fixed_border_box_size) return self.size.get(axis).value.value();
         if (self.minimum_contribution_cache.get(axis)) |cached| return cached;
         const size = self.minimum_contribution(Tree, tree_ref, axis, axis_tracks, grid_area_size_value, inner_node_size);
         self.minimum_contribution_cache.set(axis, size);

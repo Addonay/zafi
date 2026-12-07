@@ -20,7 +20,7 @@ const GridItem = grid_item.GridItem;
 const TrackCounts = grid_track_counts.TrackCounts;
 const AlignContent = style.alignment.AlignContent;
 const AbstractAxis = geometry.AbstractAxis;
-const TrackSizeEstimateFn = grid_item.TrackSizeEstimateFn;
+const TrackSizeEstimateMode = grid_item.TrackSizeEstimateMode;
 
 /// Takes an axis, and a list of grid items sorted firstly by whether they cross
 /// a flex track in the specified axis (items that don't cross a flex track
@@ -45,13 +45,13 @@ const ItemBatcher = struct {
     inline fn next(self: *ItemBatcher, items: []GridItem) ?BatchResult {
         if (self.current_is_flex or self.index_offset >= items.len) return null;
 
-        const item = items[self.index_offset];
+        const item = &items[self.index_offset];
         self.current_span = item.span(self.axis);
         self.current_is_flex = item.crosses_flexible_track(self.axis);
 
         const next_index_offset = if (self.current_is_flex) items.len else blk: {
             var position = items.len;
-            for (items, 0..) |candidate, index| {
+            for (items[self.index_offset..], self.index_offset..) |*candidate, index| {
                 if (candidate.crosses_flexible_track(self.axis) or candidate.span(self.axis) > self.current_span) {
                     position = index;
                     break;
@@ -68,7 +68,7 @@ const ItemBatcher = struct {
 
 /// Captures the variables used to compute the intrinsic sizes of children.
 /// Generic over the tree type so it works with any `LayoutTree` implementation.
-fn IntrinsicSizeMeasurer(comptime Tree: type) type {
+fn IntrinsicSizeMeasurer(comptime Tree: type, comptime estimate_mode: TrackSizeEstimateMode) type {
     return struct {
     /// This type. Declared inside the struct body so the methods below can name
     /// their own receiver.
@@ -76,19 +76,16 @@ fn IntrinsicSizeMeasurer(comptime Tree: type) type {
 
     tree_ref: *Tree,
     other_axis_tracks: []const GridTrack,
-    get_track_size_estimate: TrackSizeEstimateFn(Tree),
     axis: AbstractAxis,
     inner_node_size: geometry.Size(?f32),
 
     inline fn gridAreaSize(self: *Self, item: *GridItem, axis_tracks: []const GridTrack) geometry.Size(?f32) {
         return item.grid_area_size_cached(
-            Tree,
             self.axis,
             axis_tracks,
             self.other_axis_tracks,
             self.inner_node_size,
-            self.get_track_size_estimate,
-            self.tree_ref,
+            estimate_mode,
         );
     }
 
@@ -140,10 +137,9 @@ fn cmpByCrossFlexThenSpanThenStart(axis: AbstractAxis, item_a: GridItem, item_b:
 /// When applying the track sizing algorithm and estimating the size in the other
 /// axis for content sizing items we should take into account align-content/justify-content
 /// if both the grid container and all items in the other axis have definite sizes.
-pub fn compute_alignment_gutter_adjustment(comptime Tree: type, alignment: AlignContent,
+pub fn compute_alignment_gutter_adjustment(alignment: AlignContent,
     axis_inner_node_size: ?f32,
-    tree_ref: *Tree,
-    get_track_size_estimate: TrackSizeEstimateFn(Tree),
+    comptime estimate_mode: TrackSizeEstimateMode,
     tracks: []const GridTrack,
 ) f32 {
     if (tracks.len <= 1) return 0;
@@ -167,8 +163,8 @@ pub fn compute_alignment_gutter_adjustment(comptime Tree: type, alignment: Align
 
     if (axis_inner_node_size) |axis_size| {
         var track_size_sum: f32 = 0;
-        for (tracks) |track| {
-            const estimate = get_track_size_estimate(track, axis_size, tree_ref) orelse return 0;
+        for (tracks) |*track| {
+            const estimate = estimate_mode.estimate(track, axis_size) orelse return 0;
             track_size_sum += estimate;
         }
         const free_space = math.f32_max(0, axis_size - track_size_sum);
@@ -198,23 +194,30 @@ pub fn resolve_item_track_indexes(items: []GridItem, column_counts: TrackCounts,
 /// Determine (in each axis) whether the item crosses any flexible or intrinsic tracks
 pub fn determine_if_item_crosses_flexible_or_intrinsic_tracks(items: []GridItem, columns: []const GridTrack, rows: []const GridTrack) void {
     for (items) |*item| {
-        item.crosses_flexible_column = any_spanned(item.*, .inline_axis, columns, is_flexible_track);
-        item.crosses_intrinsic_column = any_spanned(item.*, .inline_axis, columns, has_intrinsic_sizing_function);
-        item.crosses_flexible_row = any_spanned(item.*, .block, rows, is_flexible_track);
-        item.crosses_intrinsic_row = any_spanned(item.*, .block, rows, has_intrinsic_sizing_function);
+        var flex_col = false;
+        var intr_col = false;
+        const col_range = item.track_range_excluding_lines(.inline_axis);
+        if (col_range.end <= columns.len and col_range.start < col_range.end) {
+            for (columns[col_range.start..col_range.end]) |*track| {
+                if (track.is_flexible()) flex_col = true;
+                if (track.has_intrinsic_sizing_function()) intr_col = true;
+            }
+        }
+        item.crosses_flexible_column = flex_col;
+        item.crosses_intrinsic_column = intr_col;
+
+        var flex_row = false;
+        var intr_row = false;
+        const row_range = item.track_range_excluding_lines(.block);
+        if (row_range.end <= rows.len and row_range.start < row_range.end) {
+            for (rows[row_range.start..row_range.end]) |*track| {
+                if (track.is_flexible()) flex_row = true;
+                if (track.has_intrinsic_sizing_function()) intr_row = true;
+            }
+        }
+        item.crosses_flexible_row = flex_row;
+        item.crosses_intrinsic_row = intr_row;
     }
-}
-
-fn is_flexible_track(track: GridTrack) bool {
-    return track.is_flexible();
-}
-
-fn has_intrinsic_sizing_function(track: GridTrack) bool {
-    return track.has_intrinsic_sizing_function();
-}
-
-fn any_spanned(item: GridItem, axis: AbstractAxis, tracks: []const GridTrack, predicate: *const fn (GridTrack) bool) bool {
-    return item.spans_track_matching(axis, tracks, predicate);
 }
 
 /// Track sizing algorithm
@@ -230,7 +233,7 @@ pub fn track_sizing_algorithm(comptime Tree: type, tree_ref: *Tree,
     axis_tracks: []GridTrack,
     other_axis_tracks: []GridTrack,
     items: []GridItem,
-    get_track_size_estimate: TrackSizeEstimateFn(Tree),
+    comptime estimate_mode: TrackSizeEstimateMode,
     has_baseline_aligned_item: bool,
     sort_scratch: *SortScratch,
 ) void {
@@ -246,7 +249,7 @@ pub fn track_sizing_algorithm(comptime Tree: type, tree_ref: *Tree,
     // If all tracks have a fixed min track sizing function and base_size = growth_limit,
     // then the track sizes are already final and we can skip the rest of this function.
     var all_final = true;
-    for (axis_tracks) |track| {
+    for (axis_tracks) |*track| {
         if (track.base_size != track.growth_limit or track.min_track_sizing_function.definite_value(percentage_basis) == null) {
             all_final = false;
             break;
@@ -256,11 +259,9 @@ pub fn track_sizing_algorithm(comptime Tree: type, tree_ref: *Tree,
 
     // Pre-computations for 11.5 Resolve Intrinsic Track Sizes
     const gutter_alignment_adjustment = compute_alignment_gutter_adjustment(
-        Tree,
         other_axis_alignment,
         inner_node_size.get(axis.other()),
-        tree_ref,
-        get_track_size_estimate,
+        estimate_mode,
         other_axis_tracks,
     );
     if (other_axis_tracks.len > 3) {
@@ -280,7 +281,7 @@ pub fn track_sizing_algorithm(comptime Tree: type, tree_ref: *Tree,
         items,
         available_grid_space.get(axis),
         inner_node_size,
-        get_track_size_estimate,
+        estimate_mode,
         sort_scratch,
     );
 
@@ -321,7 +322,7 @@ pub fn track_sizing_algorithm(comptime Tree: type, tree_ref: *Tree,
         flex_max_size,
         axis_available_space_for_expansion,
         inner_node_size,
-        get_track_size_estimate,
+        estimate_mode,
     );
 
     // 11.8. Stretch auto Tracks
@@ -370,7 +371,7 @@ const SortKind = enum {
 /// corresponding comparator exactly. The components are compared as unsigned,
 /// which preserves the signed ordering of the underlying `i16`/`u16` values
 /// under two's complement.
-fn itemKey(comptime kind: SortKind, axis: AbstractAxis, item: GridItem) u64 {
+inline fn itemKey(comptime kind: SortKind, axis: AbstractAxis, item: *const GridItem) u64 {
     return switch (kind) {
         .other_axis_start => @as(u64, @as(u16, @bitCast(item.placement(axis).start.value))),
         .cross_flex_span_start => blk: {
@@ -460,7 +461,7 @@ fn sortItemsByKey(items: []GridItem, scratch: *SortScratch, axis: AbstractAxis, 
     const entries = scratch.entries[0..items.len];
     const reordered = scratch.reordered[0..items.len];
 
-    for (items, 0..) |item, i| entries[i] = .{ .key = itemKey(kind, axis, item), .index = @intCast(i) };
+    for (items, 0..) |*item, i| entries[i] = .{ .key = itemKey(kind, axis, item), .index = @intCast(i) };
     std.mem.sort(ItemSortEntry, entries, {}, lessThanEntry);
     for (entries, 0..) |entry, i| reordered[i] = items[entry.index];
     @memcpy(items, reordered);
@@ -478,7 +479,7 @@ fn sortItemsByCrossFlexSpanStart(items: []GridItem, axis: AbstractAxis, scratch:
     var needs_sort = false;
     var seen_flex = false;
     var flex_out_of_place = false;
-    for (items) |item| {
+    for (items) |*item| {
         if (item.crosses_flexible_track(axis)) {
             seen_flex = true;
         } else {
@@ -525,7 +526,7 @@ fn resolve_item_baselines(comptime Tree: type, tree_ref: *Tree, axis: AbstractAx
         // If a row has one or zero items participating in baseline alignment then
         // baseline alignment is a no-op for those items.
         var row_baseline_item_count: usize = 0;
-        for (row_items) |item| {
+        for (row_items) |*item| {
             if (item.participates_in_baseline_alignment()) row_baseline_item_count += 1;
         }
         if (row_baseline_item_count <= 1) {
@@ -569,9 +570,9 @@ fn resolve_item_baselines(comptime Tree: type, tree_ref: *Tree, axis: AbstractAx
 
         // Compute the max baseline of all items in the row participating in baseline alignment
         var row_max_baseline: f32 = 0;
-        for (row_items) |item| {
+        for (row_items) |*item| {
             if (!item.participates_in_baseline_alignment()) continue;
-            row_max_baseline = @max(row_max_baseline, margin_box_baseline(item, inner_node_size.width));
+            row_max_baseline = @max(row_max_baseline, margin_box_baseline(item.*, inner_node_size.width));
         }
 
         // Compute the baseline shim for each item in the row participating in baseline alignment
@@ -598,7 +599,7 @@ fn resolve_intrinsic_track_sizes(comptime Tree: type, tree_ref: *Tree,
     items: []GridItem,
     axis_available_grid_space: AvailableSpace,
     inner_node_size: geometry.Size(?f32),
-    get_track_size_estimate: TrackSizeEstimateFn(Tree),
+    comptime estimate_mode: TrackSizeEstimateMode,
     sort_scratch: *SortScratch,
 ) void {
 
@@ -609,10 +610,9 @@ fn resolve_intrinsic_track_sizes(comptime Tree: type, tree_ref: *Tree,
     sortItemsByCrossFlexSpanStart(items, axis, sort_scratch);
 
     const axis_inner_node_size = inner_node_size.get(axis);
-    var item_sizer = IntrinsicSizeMeasurer(Tree){
+    var item_sizer = IntrinsicSizeMeasurer(Tree, estimate_mode){
         .tree_ref = tree_ref,
         .other_axis_tracks = other_axis_tracks,
-        .get_track_size_estimate = get_track_size_estimate,
         .axis = axis,
         .inner_node_size = inner_node_size,
     };
@@ -1124,12 +1124,11 @@ fn expand_flexible_tracks(comptime Tree: type, tree_ref: *Tree,
     axis_max_size: ?f32,
     axis_available_space_for_expansion: AvailableSpace,
     inner_node_size: geometry.Size(?f32),
-    get_track_size_estimate: TrackSizeEstimateFn(Tree),
+    comptime estimate_mode: TrackSizeEstimateMode,
 ) void {
-    var item_sizer = IntrinsicSizeMeasurer(Tree){
+    var item_sizer = IntrinsicSizeMeasurer(Tree, estimate_mode){
         .tree_ref = tree_ref,
         .other_axis_tracks = other_axis_tracks,
-        .get_track_size_estimate = get_track_size_estimate,
         .axis = axis,
         .inner_node_size = inner_node_size,
     };
