@@ -72,4 +72,57 @@ pub fn build(b: *std.Build) !void {
         example_step.dependOn(&run_exe.step);
         examples_step.dependOn(&run_exe.step);
     }
+
+    // Interactive Terminal UI example (`zig build example-tui`).
+    // In `zig build examples` (used in CI/release checks) we run `--snapshot`
+    // so it renders a single frame and exits cleanly without requiring a TTY.
+    const tui_exe = b.addExecutable(.{
+        .name = "tui",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/tui.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zafi", .module = zafi_mod }},
+        }),
+    });
+    const run_tui = b.addRunArtifact(tui_exe);
+    run_tui.addPassthruArgs();
+    const tui_step = b.step("example-tui", "Run the interactive Terminal UI example");
+    tui_step.dependOn(&run_tui.step);
+
+    const run_tui_snapshot = b.addRunArtifact(tui_exe);
+    run_tui_snapshot.addArg("--snapshot");
+    examples_step.dependOn(&run_tui_snapshot.step);
+
+    // Optional graphical dashboard example (`examples/gui.zig`) powered by
+    // `raylib_zig`. Kept behind `-Dgui=true` with `.lazy = true` so normal
+    // builds and downstream consumers never download raylib.
+    const enable_gui = b.option(bool, "gui", "Enable the raylib-zig GUI example (fetches lazy raylib_zig dependency)") orelse false;
+    const gui_step = b.step("example-gui", "Run the Multiplex raylib-zig GUI example (pass -Dgui=true)");
+    if (enable_gui) {
+        const raylib_dep = try b.dependencyLazy("raylib_zig", .{
+            .target = target,
+            .optimize = optimize,
+        });
+        if (b.graph.needed_lazy_dependencies.count() != 0) return error.LazyDependencyNeeded;
+
+        const gui_exe = b.addExecutable(.{
+            .name = "gui",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/gui.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "zafi", .module = zafi_mod },
+                    .{ .name = "raylib", .module = raylib_dep.module("raylib") },
+                },
+            }),
+        });
+        gui_exe.root_module.linkLibrary(raylib_dep.artifact("raylib"));
+        b.installArtifact(gui_exe);
+        const run_gui = b.addRunArtifact(gui_exe);
+        gui_step.dependOn(&run_gui.step);
+    } else {
+        gui_step.dependOn(&b.addFail("Pass -Dgui=true to fetch raylib_zig and run the GUI example: `zig build example-gui -Dgui=true`").step);
+    }
 }

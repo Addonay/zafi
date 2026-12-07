@@ -102,8 +102,10 @@ grid holy grail, nested layouts, text/image measurement, custom `LayoutTree`
 implementations, and stateful text-layout integration), runnable via:
 
 ```sh
-zig build examples                 # build and run all examples
-zig build example-grid_holy_grail  # run a single example
+zig build examples                             # build and run all zero-dep examples
+zig build example-grid_holy_grail              # run a single layout example
+zig build example-tui                          # run the interactive Terminal UI example
+zig build example-gui -Dgui=true               # run the Multiplex raylib-zig GUI example (lazy dep)
 ```
 
 ### Using your own tree
