@@ -920,6 +920,7 @@ fn generate_item_list(comptime Tree: type, tree_ref: *Tree,
 
         const is_in_same_bfc: bool = is_block and
             !is_table and
+            !child_style.is_replaced() and
             !position.is_out_of_flow() and
             is_not_floated and
             !is_scroll_container and
@@ -1381,6 +1382,11 @@ fn perform_final_layout_on_in_flow_children(comptime Tree: type, tree_ref: *Tree
                 const styled_height = math.option_maybe_clamp(item.size.height, item.min_size.height, item.max_size.height);
                 const min_height = @max(styled_height orelse item.min_size.height orelse 0, item.padding_border_sum.height);
 
+                // An item that resolves its own width (a table or replaced box that isn't stretched)
+                // may be laid out wider than the width tested by `border_box_fits` (e.g. a table is
+                // never narrower than its min-content width), so its laid-out width is checked too.
+                const check_laid_out_width = (item.is_table or item.is_compressible_replaced) and justify_self.keyword != .stretch;
+
                 // Find the highest slot that fits the full border box beside the floats.
                 var slot_segment: ?usize = null;
                 const slot = search: while (true) {
@@ -1388,22 +1394,25 @@ fn perform_final_layout_on_in_flow_children(comptime Tree: type, tree_ref: *Tree
                     const segment_id = candidate.segment_id orelse break candidate;
                     var width = @max(@max(candidate.stretch_width, min_auto_width), 0.0);
                     while (border_box_fits(item, candidate, width)) {
-                        if (candidate.height == std.math.inf(f32)) break :search candidate;
+                        if (candidate.height == std.math.inf(f32) and !check_laid_out_width) break :search candidate;
 
                         // Probe with the final layout inputs since a narrower slot may
                         // make the child taller. Retry only when the width decreases.
-                        const height = blk: {
+                        const probe_size = blk: {
                             const mark = TreeApi.scratch_mark(tree_ref);
                             defer TreeApi.scratch_release(tree_ref, mark);
                             const probe_inputs = try inputs.for_width(Tree, tree_ref, item, width);
-                            break :blk (try TreeApi.compute_child_layout(tree_ref, item.node_id, probe_inputs)).size.height;
+                            break :blk (try TreeApi.compute_child_layout(tree_ref, item.node_id, probe_inputs)).size;
                         };
+                        const height = probe_size.height;
+                        if (check_laid_out_width and probe_size.width > candidate.border_width + FIT_TOLERANCE) break;
                         if (height <= candidate.height) break :search candidate;
 
                         candidate = block_ctx.find_bfc_slot_with_height(min_y, @max(height, min_height), x_margins, direction, item.clear, slot_segment);
                         const narrower_width = @max(@max(candidate.stretch_width, min_auto_width), 0.0);
                         if (narrower_width >= width) {
-                            if (border_box_fits(item, candidate, narrower_width)) break :search candidate;
+                            const laid_out_fits = !check_laid_out_width or probe_size.width <= candidate.border_width + FIT_TOLERANCE;
+                            if (laid_out_fits and border_box_fits(item, candidate, narrower_width)) break :search candidate;
                             break;
                         }
                         width = narrower_width;

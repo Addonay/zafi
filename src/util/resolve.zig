@@ -15,8 +15,10 @@ pub inline fn maybe_resolve(value: anytype, context: ?f32) ?f32 {
     };
 }
 
+/// Resolves an indefinite percentage basis as zero, preserving the absolute part
+/// of `calc()`. Auto and intrinsic keywords resolve to zero.
 pub inline fn resolve_or_zero(value: anytype, context: ?f32) f32 {
-    return maybe_resolve(value, context) orelse 0;
+    return maybe_resolve(value, context orelse 0) orelse 0;
 }
 
 pub inline fn resolve(value: dimension.LengthPercentage, basis: f32) f32 {
@@ -73,10 +75,10 @@ pub inline fn maybe_resolve_dimension(value: dimension.Dimension, context: ?f32)
 }
 
 pub inline fn resolve_or_zero_length(value: dimension.LengthPercentage, context: ?f32) f32 {
-    return maybe_resolve_length(value, context) orelse 0;
+    return maybe_resolve_length(value, context orelse 0) orelse 0;
 }
 pub inline fn resolve_or_zero_auto(value: dimension.LengthPercentageAuto, context: ?f32) f32 {
-    return maybe_resolve_auto(value, context) orelse 0;
+    return maybe_resolve_auto(value, context orelse 0) orelse 0;
 }
 pub inline fn resolve_or_zero_dimension(value: dimension.Dimension, context: ?f32) f32 {
     return maybe_resolve_dimension(value, context) orelse 0;

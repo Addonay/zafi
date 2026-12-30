@@ -830,10 +830,10 @@ inline fn resolve_margin_options(value: Rect(dimension.LengthPercentageAuto), ba
 
 inline fn resolve_length_rect_or_zero(value: Rect(dimension.LengthPercentage), basis: ?f32) Rect(f32) {
     return .{
-        .left = value.left.resolve_to_option(basis) orelse 0,
-        .right = value.right.resolve_to_option(basis) orelse 0,
-        .top = value.top.resolve_to_option(basis) orelse 0,
-        .bottom = value.bottom.resolve_to_option(basis) orelse 0,
+        .left = value.left.resolve_to_option(basis orelse 0) orelse 0,
+        .right = value.right.resolve_to_option(basis orelse 0) orelse 0,
+        .top = value.top.resolve_to_option(basis orelse 0) orelse 0,
+        .bottom = value.bottom.resolve_to_option(basis orelse 0) orelse 0,
     };
 }
 
