@@ -56,21 +56,23 @@ for the Taffy pin.
 | #24 | `calc()` resolves through the host resolver (see below). Merged to dev. |
 | #25 | 0.4.0: custom style types, Taffy-parity CSS parsing, faster than Taffy with less memory, review/fuzz fixes. **Released to main as 0.4.0** (`686112d`). |
 | #27 | Cache-key sign-bit fix + 11 Taffy issues zafi shared (see "Taffy issue triage"). Released as **0.4.1**. |
+| #29–#33 | Taffy 0.16 block/float layout (0.4.2), v0.16.1 definiteness fixes, performance pass, example ports. Released as **0.5.0** / **0.5.1**. |
+| 0.6.0 | Taffy `6552ae5` (v0.17.0 plus 3): grid lanes, float, flex, leaf aspect-ratio and calc fixes, stricter grid parsing; new hand-written tests; grid lanes and zafi-only benchmarks. |
 
 ## Getting a fresh checkout running
 
 ```sh
 git clone https://github.com/Addonay/zafi && cd zafi
-git checkout feat/style-view        # the in-flight work (or dev)
+git checkout dev
 bash tools/fetch-reference.sh       # clones Taffy at the pin into .references/taffy
 zig build test && zig build test -Dserde=true
-cd tools && zig build fixtures      # full Taffy XML corpus; expect 6800/6800
+cd tools && zig build fixtures      # full Taffy XML corpus; expect 7360/7360
 ```
 
 - The Taffy reference **must** live at `.references/taffy` (gitignored). The
   fixture runner has that path baked in (`tools/build.zig`). It must be a real
   clone of upstream `https://github.com/DioxusLabs/taffy` at
-  `d0ab9cf7344d702d2d24774d31e5237bde989c14` (v0.16.1). **No symlinks to other local
+  `6552ae5054ca75803adb724dccb2df611c01de94` (main, v0.17.0 plus 3). **No symlinks to other local
   projects**: the owner was explicit about this.
 - Tools are a separate Zig package in `tools/` that depends on `..` by path:
   `cd tools && zig build fixtures | fixtures-bin | bench-bin | bench-compare | audit | parity`.
@@ -82,7 +84,7 @@ cd tools && zig build fixtures      # full Taffy XML corpus; expect 6800/6800
 
 1. `zig build test`
 2. `zig build test -Dserde=true`
-3. `cd tools && zig build fixtures` → **6800/6800** at `d0ab9cf7`
+3. `cd tools && zig build fixtures` → **7360/7360** at `6552ae5`
 4. `cd tools && zig build parse-parity` → **0 mismatches, 0 memory failures**
    (CSS parsers vs Taffy; see below).
 5. `zig build test -Doptimize=ReleaseSafe` is a good extra check.
@@ -246,6 +248,25 @@ Every bug-shaped open issue on DioxusLabs/taffy was reproduced against zafi
   #733, #231 (NaN/inf never crash), #1299 case 6.
 - False positive: #732 (browsers overflow the same way). Feature request:
   #1306 (baselines in size-only cache entries).
+
+## Grid lanes (0.6.0)
+
+- `src/compute/grid/lanes.zig` ports `grid/lanes.rs`. It shares
+  `compute_container_constants`, the explicit grid, track sizing and
+  `align_and_position_item` with grid. Track sizing gets its own item list (the
+  definite items plus virtual ones), so the real items are never reordered.
+- Virtual items have pre-filled contribution caches; `fixed_border_box_size`
+  must stay false on them, or the fast path skips those caches.
+- `DetailedLayoutInfo.grid_lanes`: hosts without `set_detailed_grid_lanes_info`
+  store the pointer through `set_detailed_layout_info`; the algorithms tell the
+  two apart by the node's `display`.
+
+## Known bug (also in 0.5.1)
+
+Rarely (about 1 in 4,000 random trees), an incremental relayout after one
+`set_style` differs from a fresh layout. Only seen in trees with block
+containers. To reproduce: in `src/fuzz_test.zig` use displays
+`.flex, .grid, .block`, seeds 101, 202, 302, 403, 504, 605 and 1500 iterations.
 
 ## Next ideas
 

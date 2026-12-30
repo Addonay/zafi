@@ -1,6 +1,6 @@
 # zafi
 
-A CSS box layout engine for Zig: flexbox, grid, block layout with floats,
+A CSS box layout engine for Zig: flexbox, grid, grid lanes (masonry), block layout with floats,
 absolute positioning, RTL, baselines, intrinsic (content) sizing and scrollable
 overflow. No dependencies.
 
@@ -14,32 +14,44 @@ tree type.
 
 | | |
 | --- | --- |
-| Layout behavior | Passes all 6,800 generated layout fixtures at Taffy v0.16.1 (`d0ab9cf7`) |
+| Layout behavior | Passes all 7,360 generated layout fixtures at Taffy `6552ae5` (v0.17.0 plus three commits) |
 | Zig | 0.17.0 or newer |
 | Dependencies | none (optional `serde.zig` for Taffy-compatible JSON) |
-| CSS value parsing | Same results as Taffy's `parse` feature on a 17,126-case differential corpus |
+| CSS value parsing | Same results as Taffy's `parse` feature on a 18,803-case differential corpus |
 | Robustness | Randomized trees with hostile styles (NaN, infinities, huge spans) never crash, and incremental relayout matches a fresh layout |
 
 ## Performance
 
-Measured against Taffy v0.16.1 (`d0ab9cf7`) on a Ryzen 5 5625U. Zig 0.17.1
-used ReleaseFast, and Rust 1.100 used `opt-level=3` with LTO. Both targeted the
-native CPU, used the system allocator, and measured peak live bytes. Timings are
-the best of 24 interleaved runs on one logical CPU. Ratios are zafi / Taffy.
-Lower is better.
+Measured against Taffy at `6552ae5` (v0.17.0 plus three commits) on a Ryzen 5
+5625U. Zig 0.17.1 used ReleaseFast, and Rust 1.100 used `opt-level=3` with LTO.
+Both targeted the native CPU, used the system allocator, and measured peak live
+bytes. Timings are the best of 60 interleaved runs on one logical CPU. Ratios
+are zafi / Taffy. Lower is better.
 
 | scenario | time | memory |
 | --- | --- | --- |
-| rebuild a 1000-item flex row every frame | **0.82x** | **0.81x** |
-| relayout a 50x50 auto grid after restyling one cell | **0.63x** | **0.70x** |
-| flex row, 1000 items | **0.78x** | **0.80x** |
-| wrapping flex, 500 items | **0.82x** | **0.99x** |
-| 50-deep nested blocks | **0.79x** | **0.34x** |
+| rebuild a 1000-item flex row every frame | **0.86x** | **0.80x** |
+| relayout a 50x50 auto grid after restyling one cell | **0.63x** | **0.69x** |
+| flex row, 1000 items | **0.81x** | **0.80x** |
+| wrapping flex, 500 items | **0.85x** | **0.98x** |
+| 50-deep nested blocks | **0.74x** | **0.33x** |
 | block layout avoiding floats, 128 independent sections | **0.86x** | **0.46x** |
-| nested flex > grid > block | **0.85x** | **0.91x** |
-| 50x50 fixed grid, fresh tree | **0.65x** | **0.70x** |
-| create a 10,000-node tree | **0.24x** | **0.47x** |
-| **geometric mean** | **0.679x** | **0.650x** |
+| nested flex > grid > block | **0.79x** | **0.90x** |
+| 50x50 fixed grid, fresh tree | **0.70x** | **0.69x** |
+| grid lanes, 1000 items in 6 flexible tracks | **0.83x** | **0.79x** |
+| grid lanes, 1000 items with spans and dense packing | **0.85x** | **0.86x** |
+| grid lanes, 1000 items in 6 intrinsic tracks | **0.75x** | **0.88x** |
+| create a 10,000-node tree | **0.25x** | **0.46x** |
+| **geometric mean** | **0.71x** | **0.69x** |
+
+Things zafi's built-in tree does that `TaffyTree` does not, so there is no
+ratio to give (same machine and method):
+
+| scenario | time | peak memory |
+| --- | --- | --- |
+| flex row, 1000 items, every width a `calc()` resolved by the tree | 288 µs (251 µs with plain lengths) | 1.31 MB |
+| flex row, 1000 items, tree and layout scratch in a caller-owned arena | 278 µs, 1 backing allocation | 1.96 MB |
+| `mark_all_dirty`, then full relayout of a 50x50 auto grid | 672 µs | 4.47 MB |
 
 A node takes 880 bytes (Taffy: about 1.3 KB): grid-only style properties
 and rarely used per-node data are stored out of line, only for the nodes
@@ -166,6 +178,27 @@ The `MeasureFunc` callback receives a `*const zafi.Style`, so a host with its
 own style type measures content through the size callback of
 `zafi.compute_leaf_layout` (from its `compute_leaf_layout` hook) instead.
 
+## Grid lanes (masonry)
+
+`display: grid-lanes` ([css-grid-3](https://drafts.csswg.org/css-grid-3/)) stacks
+items into the columns (or rows) of a grid. It supports everything Taffy's
+`grid_lanes` feature does: spanning and line-placed items, dense packing,
+intrinsic and `auto-fill`/`auto-fit` tracks, baselines and absolutely positioned
+children. It is always available; there is no feature flag.
+
+```zig
+const root = try tree.new_with_children(.{
+    .display = .grid_lanes,
+    .grid_template_columns = &.{ .{ .single = .from_fr(1) }, .{ .single = .from_fr(1) } },
+    .gap = .{ .width = .length(8), .height = .length(8) },
+    // Optional: `.grid_lanes_direction = .row`, `.fit_tolerance = .length(16)`,
+    // `.grid_auto_flow = .row_dense`.
+}, items);
+```
+
+The used tracks and each item's lanes are in `tree.detailed_layout_info(root)`
+(`.grid_lanes`, a `zafi.compute.grid.DetailedGridLanesInfo`).
+
 ## `calc()`
 
 `calc()` values are opaque host handles: zafi stores the pointer and asks the
@@ -192,7 +225,7 @@ Like Taffy, a calc value with no definite basis is treated as indefinite (e.g.
 
 Style values parse from CSS text with the same grammar as Taffy's `parse`
 feature (a port of its `cssparser`-based parsers, checked against Taffy on a
-17k-case corpus):
+18k-case corpus):
 
 ```zig
 const width = try zafi.Dimension.from_str("fit-content(50%)");

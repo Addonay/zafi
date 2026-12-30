@@ -159,7 +159,9 @@ def main() -> int:
         return 0
 
     only_taffy = sorted(set(taffy) - set(port))
-    only_port = sorted(set(port) - set(taffy))
+    # Features Taffy's tree does not have; reported on their own, never in the mean.
+    extras = sorted(name for name in port if name.startswith("zafi_only_"))
+    only_port = sorted(set(port) - set(taffy) - set(extras))
 
     lines = [
         "Matched benchmark: pinned Taffy (Rust, LTO) vs Zig port (ReleaseFast)",
@@ -211,6 +213,10 @@ def main() -> int:
     if ratios:
         geometric = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
         lines += ["", f"geometric mean ratio: {geometric:.3f}x ({len(ratios)} comparable scenarios)"]
+
+    if extras:
+        lines += ["", "zafi-only features (no Taffy counterpart, not in the mean):"]
+        lines += [f"{name:30s} {port[name][1]:12d} ns {port[name][2]:12d} bytes" for name in extras]
 
     if excluded:
         lines += ["", "EXCLUDED from the mean: " + ", ".join(excluded)]

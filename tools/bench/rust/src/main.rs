@@ -117,6 +117,74 @@ fn flex_row() {
         .unwrap();
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LanesKind {
+    Uniform,
+    Dense,
+    Intrinsic,
+}
+
+/// Deterministic pseudo-random stream shared with the Zig harness.
+struct Lcg(u32);
+
+impl Lcg {
+    fn below(&mut self, limit: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(1103515245).wrapping_add(12345);
+        (self.0 >> 16) % limit
+    }
+}
+
+/// Taffy's `grid_lanes` benchmark shapes: 1000 items stacked into 6 tracks.
+fn grid_lanes(kind: LanesKind) {
+    let mut tree: TaffyTree<String> = TaffyTree::new();
+    let mut children = Vec::with_capacity(1000);
+    let mut random = Lcg(12345);
+    for _ in 0..1000 {
+        let mut item: Style<String> = Style {
+            size: Size { width: Dimension::auto(), height: Dimension::length((40 + random.below(360)) as f32) },
+            ..Default::default()
+        };
+        if kind == LanesKind::Intrinsic {
+            item.size.width = Dimension::length((40 + random.below(120)) as f32);
+        }
+        if kind != LanesKind::Uniform {
+            let roll = random.below(100);
+            if roll < 25 {
+                item.grid_column = Line { start: GridPlacement::Auto, end: GridPlacement::Span(2 + random.below(2) as u16) };
+            } else if roll < 30 {
+                item.grid_column = Line { start: line(1 + random.below(6) as i16), end: GridPlacement::Auto };
+            }
+        }
+        children.push(tree.new_leaf(item).unwrap());
+    }
+    let columns: Vec<GridTemplateComponent<String>> = if kind == LanesKind::Intrinsic {
+        vec![auto(), min_content(), max_content(), minmax(auto(), fr(1.0)), auto(), min_content()]
+    } else {
+        vec![fr(1.0); 6]
+    };
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                size: Size { width: Dimension::length(1200.0), height: Dimension::auto() },
+                gap: Size { width: LengthPercentage::length(8.0), height: LengthPercentage::length(8.0) },
+                grid_template_columns: columns,
+                grid_auto_flow: if kind == LanesKind::Dense { GridAutoFlow::RowDense } else { GridAutoFlow::Row },
+                ..Default::default()
+            },
+            &children,
+        )
+        .unwrap();
+    tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    // Both harnesses check the same height, so they are known to do the same layout.
+    let expected = match kind {
+        LanesKind::Uniform => 38065.0,
+        LanesKind::Dense => 53725.0,
+        LanesKind::Intrinsic => 56041.0,
+    };
+    assert_eq!(tree.layout(root).unwrap().size.height, expected, "{kind:?}");
+}
+
 fn flex_wrap() {
     let mut tree: TaffyTree<String> = TaffyTree::new();
     let mut children = Vec::with_capacity(500);
@@ -448,6 +516,9 @@ fn main() {
     measure("block_nested_50", 30, filter, block_nested);
     measure("block_float_avoidance", 30, filter, block_float_avoidance);
     measure("mixed_flex_grid_block", 10, filter, mixed);
+    measure("grid_lanes_uniform", 20, filter, || grid_lanes(LanesKind::Uniform));
+    measure("grid_lanes_dense", 20, filter, || grid_lanes(LanesKind::Dense));
+    measure("grid_lanes_intrinsic", 20, filter, || grid_lanes(LanesKind::Intrinsic));
     measure_stateful("rebuild_flex_1000", 50, filter, rebuild_setup, rebuild_step);
     measure_stateful("relayout_grid_50x50", 50, filter, relayout_setup, relayout_step);
 }

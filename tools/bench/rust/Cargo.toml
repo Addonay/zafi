@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 # Pinned source checkout restored by tools/fetch-reference.sh.
-taffy = { path = "../../../.references/taffy" }
+taffy = { path = "../../../.references/taffy", features = ["grid_lanes"] }
 
 # Match the Zig `-Doptimize=ReleaseFast` comparison at Taffy's best: full LTO
 # and a single codegen unit.
