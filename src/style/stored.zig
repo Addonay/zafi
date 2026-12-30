@@ -20,7 +20,7 @@ const view = @import("view.zig");
 const style_info = @typeInfo(Style).@"struct";
 
 fn isGridField(comptime name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "grid_");
+    return std.mem.startsWith(u8, name, "grid_") or std.mem.eql(u8, name, "fit_tolerance");
 }
 
 /// A struct with `Style`'s fields (and defaults) for which `isGridField` is `grid`.
@@ -58,7 +58,7 @@ const default_grid: Grid = .{};
 inline fn gridIsDefault(v: *const Style) bool {
     return v.grid_template_rows.len == 0 and v.grid_template_columns.len == 0 and
         v.grid_auto_rows.len == 0 and v.grid_auto_columns.len == 0 and
-        v.grid_auto_flow == .row and v.grid_template_areas == null and
+        v.grid_auto_flow == .row and v.grid_lanes_direction == .normal and v.fit_tolerance.is_zero() and v.grid_template_areas == null and
         v.grid_template_column_names.len == 0 and v.grid_template_row_names.len == 0 and
         v.grid_row.start == .auto and v.grid_row.end == .auto and
         v.grid_column.start == .auto and v.grid_column.end == .auto;
@@ -69,6 +69,7 @@ comptime {
         "grid_template_rows",         "grid_template_columns",    "grid_auto_rows", "grid_auto_columns",
         "grid_auto_flow",             "grid_template_areas",      "grid_template_column_names",
         "grid_template_row_names",    "grid_row",                 "grid_column",
+        "grid_lanes_direction",       "fit_tolerance",
     };
     const names = @typeInfo(Grid).@"struct".field_names;
     if (names.len != checked.len) @compileError("update stored.gridIsDefault for the new grid properties");

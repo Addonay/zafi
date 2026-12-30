@@ -128,7 +128,15 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
     node: NodeId,
     order: u32,
     grid_area: geometry.Rect(f32),
+    /// Percentage basis for the item's styles, a `Size(f32)` or `Size(?f32)`. Grid
+    /// passes the grid area size; grid lanes (css-grid-3) items have the container's
+    /// content box as their containing block in the stacking axis, which is null in
+    /// the block axis of an auto-height container.
+    containing_block_size: anytype,
     container_alignment_styles: geometry.InBothAbsAxis(AlignItems),
+    /// Axes where `normal` self-alignment behaves as `start` instead of `stretch`
+    /// (the stacking axis of grid lanes, css-grid-3 §6.4).
+    normal_as_start: geometry.InBothAbsAxis(bool),
     baseline_shim: f32,
     direction: Direction,
     /// The container's border plus scrollbar gutters (its padding-box frame)
@@ -152,32 +160,32 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
 
     const position = item_style.get(.position);
     const inset_horizontal = geometry.Line(?f32){
-        .start = item_style.get(.inset).left.resolve_to_option(grid_area_size.width),
-        .end = item_style.get(.inset).right.resolve_to_option(grid_area_size.width),
+        .start = item_style.get(.inset).left.resolve_to_option(containing_block_size.width),
+        .end = item_style.get(.inset).right.resolve_to_option(containing_block_size.width),
     };
     const inset_vertical = geometry.Line(?f32){
-        .start = item_style.get(.inset).top.resolve_to_option(grid_area_size.height),
-        .end = item_style.get(.inset).bottom.resolve_to_option(grid_area_size.height),
+        .start = item_style.get(.inset).top.resolve_to_option(containing_block_size.height),
+        .end = item_style.get(.inset).bottom.resolve_to_option(containing_block_size.height),
     };
-    const padding = resolve_length_rect_or_zero(item_style.get(.padding), grid_area_size.width);
-    const border = resolve_length_rect_or_zero(item_style.get(.border), grid_area_size.width);
+    const padding = resolve_length_rect_or_zero(item_style.get(.padding), containing_block_size.width);
+    const border = resolve_length_rect_or_zero(item_style.get(.border), containing_block_size.width);
     const padding_border_size = padding.add(border).sum_axes();
 
     const box_sizing_adjustment = if (item_style.get(.box_sizing) == .content_box) padding_border_size else geometry.F32Size{ .width = 0, .height = 0 };
 
     const size_style = item_style.get(.size);
     const inherent_size = maybe_add_optional_size(
-        geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_dimension_size(size_style, grid_area_size), aspect_ratio),
+        geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_dimension_size(size_style, containing_block_size), aspect_ratio),
         box_sizing_adjustment);
     const min_size = maybe_apply_aspect_ratio_optional(
         maybe_max_optional_size(
             maybe_or_optional_size(
-                maybe_add_optional_size(resolve_lpa_size(item_style.get(.min_size), grid_area_size), box_sizing_adjustment),
+                maybe_add_optional_size(resolve_lpa_size(item_style.get(.min_size), containing_block_size), box_sizing_adjustment),
                 geometry.Size(?f32){ .width = padding_border_size.width, .height = padding_border_size.height }),
             padding_border_size),
         aspect_ratio);
     const max_size = maybe_add_optional_size(
-        geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_lpa_size(item_style.get(.max_size), grid_area_size), aspect_ratio),
+        geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_lpa_size(item_style.get(.max_size), containing_block_size), aspect_ratio),
         box_sizing_adjustment);
 
     // Resolve default alignment styles if they are set on neither the parent or the node itself.
@@ -188,11 +196,11 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
     // https://www.w3.org/TR/css-grid-1/#grid-item-sizing
     const is_replaced = item_style.is_replaced();
     const horizontal_alignment = if (justify_self.keyword == .normal)
-        (if (inherent_size.width != null or size_style.width.is_sizing_keyword() or is_replaced) AlignSelf.START else AlignSelf.STRETCH)
+        (if (normal_as_start.horizontal or inherent_size.width != null or size_style.width.is_sizing_keyword() or is_replaced) AlignSelf.START else AlignSelf.STRETCH)
     else
         justify_self;
     const vertical_alignment = if (align_self.keyword == .normal)
-        (if (inherent_size.height != null or size_style.height.is_sizing_keyword() or aspect_ratio != null or is_replaced) AlignSelf.START else AlignSelf.STRETCH)
+        (if (normal_as_start.vertical or inherent_size.height != null or size_style.height.is_sizing_keyword() or aspect_ratio != null or is_replaced) AlignSelf.START else AlignSelf.STRETCH)
     else
         align_self;
     const alignment_styles = geometry.InBothAbsAxis(AlignSelf){ .horizontal = horizontal_alignment, .vertical = vertical_alignment };
@@ -200,10 +208,10 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
     // Note: This is not a bug. It is part of the CSS spec that both horizontal and vertical
     // margins resolve against the WIDTH of the grid area.
     const margin = geometry.Rect(?f32){
-        .left = item_style.get(.margin).left.resolve_to_option(grid_area_size.width),
-        .right = item_style.get(.margin).right.resolve_to_option(grid_area_size.width),
-        .top = item_style.get(.margin).top.resolve_to_option(grid_area_size.width),
-        .bottom = item_style.get(.margin).bottom.resolve_to_option(grid_area_size.width),
+        .left = item_style.get(.margin).left.resolve_to_option(containing_block_size.width),
+        .right = item_style.get(.margin).right.resolve_to_option(containing_block_size.width),
+        .top = item_style.get(.margin).top.resolve_to_option(containing_block_size.width),
+        .bottom = item_style.get(.margin).bottom.resolve_to_option(containing_block_size.width),
     };
 
     const minus_h_margins = math.f32_maybe_sub(math.f32_maybe_sub(grid_area_size.width, margin.left), margin.right);
@@ -216,10 +224,10 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
     // A size that is a sizing keyword either resolves to an exact size or is resolved
     // by measuring the item under the corresponding available space constraint.
     const keyword_width: ?sizing_keyword.SizingKeywordResolution = if (inherent_size.width == null) blk: {
-        break :blk sizing_keyword.resolve_sizing_keyword(size_style.width, grid_area_minus_item_margins_size.width, grid_area_size.width);
+        break :blk sizing_keyword.resolve_sizing_keyword(size_style.width, grid_area_minus_item_margins_size.width, containing_block_size.width);
     } else null;
     const keyword_height: ?sizing_keyword.SizingKeywordResolution = if (inherent_size.height == null) blk: {
-        break :blk sizing_keyword.resolve_sizing_keyword(size_style.height, grid_area_minus_item_margins_size.height, grid_area_size.height);
+        break :blk sizing_keyword.resolve_sizing_keyword(size_style.height, grid_area_minus_item_margins_size.height, containing_block_size.height);
     } else null;
 
     // If both axes need to be measured then resolve them with a single measure call
@@ -229,7 +237,7 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
             const measured = try TreeApi.measure_child_size_both(tree_ref, 
                 node,
                 .{ .width = null, .height = null },
-                map_optional_some(grid_area_size),
+                map_optional_some(containing_block_size),
                 .{ .width = keyword_width.?.measure, .height = keyword_height.?.measure },
                 .inherent_size,
                 .{ .start = false, .end = false });
@@ -256,7 +264,7 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
                 .measure => |available_width| keyword_measured_size.width orelse (try TreeApi.measure_child_size(tree_ref, 
                     node,
                     .{ .width = null, .height = null },
-                    map_optional_some(grid_area_size),
+                    map_optional_some(containing_block_size),
                     .{ .width = available_width, .height = .{ .definite = grid_area_minus_item_margins_size.height } },
                     .inherent_size,
                     .horizontal,
@@ -295,7 +303,7 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
                     break :blk keyword_measured_size.height orelse (try TreeApi.measure_child_size(tree_ref,
                         node,
                         .{ .width = width, .height = null },
-                        map_optional_some(grid_area_size),
+                        map_optional_some(containing_block_size),
                         .{
                             .width = if (width) |w| .{ .definite = w } else .{ .definite = grid_area_minus_item_margins_size.width },
                             .height = available_height,
@@ -327,7 +335,7 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
         const measured = try TreeApi.measure_child_size_both(tree_ref, 
             node,
             .{ .width = width, .height = height },
-            map_optional_some(grid_area_size),
+            map_optional_some(containing_block_size),
             map_optional_definite(grid_area_minus_item_margins_size),
             .inherent_size,
             .{ .start = false, .end = false });
@@ -340,7 +348,7 @@ pub fn align_and_position_item(comptime Tree: type, tree_ref: *Tree,
         .axis = .both,
         .known_dimensions = layout_size,
         .known_dimensions_are_definite = .{ .width = true, .height = height_is_definite },
-        .parent_size = map_optional_some(grid_area_size),
+        .parent_size = map_optional_some(containing_block_size),
         .available_space = map_optional_definite(grid_area_minus_item_margins_size),
         .vertical_margins_are_collapsible = .{ .start = false, .end = false },
     });
@@ -535,11 +543,11 @@ inline fn resolve_length_rect_or_zero(value: geometry.Rect(style.dimension.Lengt
     };
 }
 
-inline fn resolve_dimension_size(value: geometry.Size(style.dimension.Dimension), basis: geometry.F32Size) geometry.Size(?f32) {
+inline fn resolve_dimension_size(value: geometry.Size(style.dimension.Dimension), basis: anytype) geometry.Size(?f32) {
     return .{ .width = value.width.resolve(basis.width), .height = value.height.resolve(basis.height) };
 }
 
-inline fn resolve_lpa_size(value: geometry.Size(style.dimension.LengthPercentageAuto), basis: geometry.F32Size) geometry.Size(?f32) {
+inline fn resolve_lpa_size(value: geometry.Size(style.dimension.LengthPercentageAuto), basis: anytype) geometry.Size(?f32) {
     return .{ .width = value.width.resolve_to_option(basis.width), .height = value.height.resolve_to_option(basis.height) };
 }
 
@@ -569,7 +577,7 @@ fn optional_size_maybe_clamp(value: geometry.Size(?f32), minimum: geometry.Size(
     return math.optional_size_maybe_clamp(value, minimum, maximum);
 }
 
-fn map_optional_some(value: geometry.F32Size) geometry.Size(?f32) {
+fn map_optional_some(value: anytype) geometry.Size(?f32) {
     return .{ .width = value.width, .height = value.height };
 }
 

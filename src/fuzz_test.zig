@@ -64,6 +64,8 @@ pub fn rstyle(r: std.Random) zafi.Style {
         s.grid_template_columns = tracks_buf[0..r.uintLessThan(usize, 6)];
         s.grid_auto_flow = @fromBackingInt(@intCast(r.uintLessThan(u8, 4)));
     }
+    s.grid_lanes_direction = @fromBackingInt(@intCast(r.uintLessThan(u8, 3)));
+    if (r.boolean()) s.fit_tolerance = if (r.boolean()) .infinite else .length(r.float(f32) * 20);
     s.grid_row = .{ .start = if (r.boolean()) .auto else .{ .line = @as(i16, @intCast(r.uintLessThan(u8, 9))) - 4 }, .end = if (r.boolean()) .{ .span = r.uintLessThan(u16, 70) } else .auto };
     s.grid_column = .{ .start = .auto, .end = if (r.boolean()) .{ .span = r.uintLessThan(u16, 5) } else .{ .line = -1 } };
     return s;

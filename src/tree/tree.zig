@@ -255,8 +255,8 @@ pub const NodeExtra = struct {
     }
 
     fn freeDetailedInfo(self: *NodeExtra, allocator: std.mem.Allocator) void {
-        if (self.detailed_layout_info != .none) {
-            if (self.detailed_info_deinit) |deinit_fn| deinit_fn(self.detailed_layout_info.grid, allocator);
+        if (self.detailed_layout_info.pointer()) |info| {
+            if (self.detailed_info_deinit) |deinit_fn| deinit_fn(info, allocator);
             self.detailed_layout_info = .none;
             self.detailed_info_deinit = null;
         }
@@ -864,10 +864,19 @@ pub const Tree = struct {
     /// previous value with the destructor supplied by its producer.
     /// The `LayoutTree` hook name for `set_detailed_grid_info`.
     pub fn set_detailed_layout_info(self: *Tree, id: NodeId, info: *const anyopaque, deinit_fn: *const fn (*const anyopaque, std.mem.Allocator) void) !void {
+        return self.storeDetailedInfo(id, .{ .grid = info }, deinit_fn);
+    }
+
+    /// `set_detailed_layout_info` for a grid lanes container.
+    pub fn set_detailed_grid_lanes_info(self: *Tree, id: NodeId, info: *const anyopaque, deinit_fn: *const fn (*const anyopaque, std.mem.Allocator) void) !void {
+        return self.storeDetailedInfo(id, .{ .grid_lanes = info }, deinit_fn);
+    }
+
+    fn storeDetailedInfo(self: *Tree, id: NodeId, info: layout.DetailedLayoutInfo, deinit_fn: *const fn (*const anyopaque, std.mem.Allocator) void) !void {
         const node_data = self.get_node_mut(id) orelse return error.InvalidInputNode;
         const extra = try node_data.extraOrCreate(self.allocator);
         extra.freeDetailedInfo(self.allocator);
-        extra.detailed_layout_info = .{ .grid = info };
+        extra.detailed_layout_info = info;
         extra.detailed_info_deinit = deinit_fn;
     }
 
@@ -1140,10 +1149,7 @@ pub const Tree = struct {
     /// Read back the detailed layout information recorded for `id`, if any.
     pub fn get_detailed_layout_info(self: *const Tree, id: NodeId) ?*const anyopaque {
         const node_data = self.get_node(id) orelse return null;
-        return switch (node_data.detailedInfo()) {
-            .grid => |info| info,
-            .none => null,
-        };
+        return node_data.detailedInfo().pointer();
     }
 
     /// Reset the scratch arena, but only for a pass that is not nested inside

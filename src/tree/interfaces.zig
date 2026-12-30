@@ -318,6 +318,14 @@ pub fn LayoutTree(comptime Self: type) type {
             return tree.set_detailed_layout_info_impl(node_id, info, deinit_fn);
         }
 
+        /// Record the detailed output of a grid lanes container. Optional: a host
+        /// without this hook stores it through `set_detailed_layout_info` (the
+        /// algorithms tell the two kinds apart by the node's `display`).
+        pub inline fn set_detailed_grid_lanes_info(tree: *Self, node_id: NodeId, info: *const anyopaque, deinit_fn: *const fn (*const anyopaque, std.mem.Allocator) void) Error!void {
+            if (comptime @hasDecl(Self, "set_detailed_grid_lanes_info")) return tree.set_detailed_grid_lanes_info(node_id, info, deinit_fn);
+            return set_detailed_layout_info(tree, node_id, info, deinit_fn);
+        }
+
         /// Drop `node_id`'s cached entries and invalidate its ancestors.
         ///
         /// The algorithms call this when a node becomes hidden, so its stale

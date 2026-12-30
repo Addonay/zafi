@@ -431,14 +431,20 @@ pub fn layout_oof_box(comptime Tree: type, tree_ref: *Tree,
     if (grid_owner) |owner| {
         if (TreeApi.get_detailed_layout_info(tree_ref, owner)) |info| {
             const grid = @import("grid/root.zig");
-            const detailed: *const grid.DetailedGridInfo = @ptrCast(@alignCast(info));
             const area_rect = Rect(f32){
                 .left = area_offset.x,
                 .right = area_offset.x + area_size.width,
                 .top = area_offset.y,
                 .bottom = area_offset.y + area_size.height,
             };
-            const grid_area = detailed.resolve_absolute_grid_area(child_style.get(.grid_row), child_style.get(.grid_column), direction, area_rect);
+            // The owner has just been laid out, so its display says which kind of detail it recorded.
+            const grid_area = if (TreeApi.get_style(tree_ref, owner).get(.display) == .grid_lanes) blk: {
+                const detailed: *const grid.DetailedGridLanesInfo = @ptrCast(@alignCast(info));
+                break :blk detailed.resolve_absolute_grid_area(child_style.get(.grid_row), child_style.get(.grid_column), direction, area_rect);
+            } else blk: {
+                const detailed: *const grid.DetailedGridInfo = @ptrCast(@alignCast(info));
+                break :blk detailed.resolve_absolute_grid_area(child_style.get(.grid_row), child_style.get(.grid_column), direction, area_rect);
+            };
             area_size = .{ .width = grid_area.right - grid_area.left, .height = grid_area.bottom - grid_area.top };
             area_offset = .{ .x = grid_area.left, .y = grid_area.top };
         }
