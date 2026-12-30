@@ -57,7 +57,8 @@ for the Taffy pin.
 | #25 | 0.4.0: custom style types, Taffy-parity CSS parsing, faster than Taffy with less memory, review/fuzz fixes. **Released to main as 0.4.0** (`686112d`). |
 | #27 | Cache-key sign-bit fix + 11 Taffy issues zafi shared (see "Taffy issue triage"). Released as **0.4.1**. |
 | #29–#33 | Taffy 0.16 block/float layout (0.4.2), v0.16.1 definiteness fixes, performance pass, example ports. Released as **0.5.0** / **0.5.1**. |
-| 0.6.0 | Taffy `6552ae5` (v0.17.0 plus 3): grid lanes, float, flex, leaf aspect-ratio and calc fixes, stricter grid parsing; new hand-written tests; grid lanes and zafi-only benchmarks. |
+| #34 | 0.6.0: Taffy `6552ae5` (v0.17.0 plus 3): grid lanes, float, flex, leaf aspect-ratio and calc fixes, stricter grid parsing; new hand-written tests; grid lanes and zafi-only benchmarks. |
+| 0.6.1 | Fix: floats lost on incremental relayout; fix: scratch stack mistook an adjacent chunk's end for its top. |
 
 ## Getting a fresh checkout running
 
@@ -261,12 +262,16 @@ Every bug-shaped open issue on DioxusLabs/taffy was reproduced against zafi
   store the pointer through `set_detailed_layout_info`; the algorithms tell the
   two apart by the node's `display`.
 
-## Known bug (also in 0.5.1)
+## Float cache rule (fixed in 0.6.1)
 
-Rarely (about 1 in 4,000 random trees), an incremental relayout after one
-`set_style` differs from a fresh layout. Only seen in trees with block
-containers. To reproduce: in `src/fuzz_test.zig` use displays
-`.flex, .grid, .block`, seeds 101, 202, 302, 403, 504, 605 and 1500 iterations.
+A same-BFC block child is served from its cache only when no cached result of
+it involves floats. Three parts, all needed:
+- `Cache.float_coupled` stays set until the cache is cleared. It used to describe
+  only the last run, so a float-free size run re-enabled an older final layout
+  that had placed floats, and those floats vanished on relayout.
+- Results that depend on a shared float context are never reusable
+  (`storeFloatCoupled` stores final ones under an unmatchable key).
+- A run with its own context that contained floats also sets the flag.
 
 ## Next ideas
 

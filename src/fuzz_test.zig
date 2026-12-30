@@ -100,7 +100,7 @@ test "layout fuzz" {
             tracks_buf = .{ .{ .single = .auto }, .{ .single = .from_fr(1) }, .{ .single = .from_length(20) }, .{ .single = .min_content }, .{ .single = .from_percent(0.3) }, .{ .single = .max_content } };
             var prng = std.Random.DefaultPrng.init(seed);
             const r = prng.random();
-            for (0..300) |_| {
+            for (0..if (hostile_mode) 300 else 1000) |_| {
                 var tree = zafi.Tree.init(std.testing.allocator);
                 defer tree.deinit();
                 var ids: [40]zafi.NodeId = undefined;
