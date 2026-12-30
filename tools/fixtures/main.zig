@@ -352,6 +352,8 @@ fn buildStyle(alloc: std.mem.Allocator, node: *const xml.Element, default_positi
     style.flex_basis = try attrOr(zafi.Dimension, node, "flex-basis", zafi.Dimension.auto);
 
     style.grid_auto_flow = try attrOr(grid.GridAutoFlow, node, "grid-auto-flow", .row);
+    style.grid_lanes_direction = try attrOr(grid.GridLanesDirection, node, "grid-lanes-direction", .normal);
+    style.fit_tolerance = try attrOr(grid.FitTolerance, node, "fit-tolerance", .zero);
     if (node.attribute("grid-template-rows")) |raw| {
         const parsed = try grid.GridTemplateComponents.from_str(alloc, raw);
         style.grid_template_rows = parsed.tracks;
@@ -489,12 +491,21 @@ fn compareNode(
     // Resolved track lists are asserted only when both the expectation and the
     // computed detailed info are available, mirroring Taffy's `tests/xml.rs`.
     const detailed = tree.detailed_layout_info(node_id) catch .none;
-    const actual_grid: ?*const zafi.compute.grid.DetailedGridInfo = switch (detailed) {
-        .none => null,
-        .grid => |pointer| @ptrCast(@alignCast(pointer)),
+    const GridInfo = zafi.compute.grid.DetailedGridInfo;
+    const LanesInfo = zafi.compute.grid.DetailedGridLanesInfo;
+    const actual_rows_text: ?[]const u8, const actual_columns_text: ?[]const u8 = switch (detailed) {
+        .none => .{ null, null },
+        .grid => |pointer| blk: {
+            const info: *const GridInfo = @ptrCast(@alignCast(pointer));
+            break :blk .{ info.grid_template_rows(alloc, 1) catch "", info.grid_template_columns(alloc, 1) catch "" };
+        },
+        .grid_lanes => |pointer| blk: {
+            const info: *const LanesInfo = @ptrCast(@alignCast(pointer));
+            break :blk .{ info.grid_template_rows(alloc, 1) catch "", info.grid_template_columns(alloc, 1) catch "" };
+        },
     };
-    if (expected.resolved_rows != null and actual_grid != null) {
-        const actual_rows = actual_grid.?.grid_template_rows(alloc, 1) catch "";
+    if (expected.resolved_rows != null and actual_rows_text != null) {
+        const actual_rows = actual_rows_text.?;
         if (!trackListsMatch(alloc, expected.resolved_rows.?, actual_rows)) {
             failures += 1;
             if (failures <= 8) {
@@ -502,8 +513,8 @@ fn compareNode(
             }
         }
     }
-    if (expected.resolved_columns != null and actual_grid != null) {
-        const actual_columns = actual_grid.?.grid_template_columns(alloc, 1) catch "";
+    if (expected.resolved_columns != null and actual_columns_text != null) {
+        const actual_columns = actual_columns_text.?;
         if (!trackListsMatch(alloc, expected.resolved_columns.?, actual_columns)) {
             failures += 1;
             if (failures <= 8) {

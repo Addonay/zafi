@@ -28,6 +28,12 @@ const scenarios = [_]Scenario{
     .{ .name = "block_nested_50", .iters = 30, .run = benchBlockNested },
     .{ .name = "block_float_avoidance", .iters = 30, .run = benchBlockFloatAvoidance },
     .{ .name = "mixed_flex_grid_block", .iters = 10, .run = benchMixed },
+    .{ .name = "grid_lanes_uniform", .iters = 20, .run = lanesScenario(.uniform) },
+    .{ .name = "grid_lanes_dense", .iters = 20, .run = lanesScenario(.dense) },
+    .{ .name = "grid_lanes_intrinsic", .iters = 20, .run = lanesScenario(.intrinsic) },
+    // Things Taffy's own tree cannot do; the Rust mirror has no counterpart.
+    .{ .name = "zafi_only_calc_flex_row", .iters = 20, .run = benchCalcFlexRow },
+    .{ .name = "zafi_only_arena_flex_row", .iters = 20, .run = benchArenaFlexRow },
 };
 
 /// A scenario whose state (the tree) lives across iterations.
@@ -40,6 +46,7 @@ const Stateful = struct {
 const stateful_scenarios = [_]Stateful{
     .{ .name = "rebuild_flex_1000", .iters = 50, .run = benchRebuild },
     .{ .name = "relayout_grid_50x50", .iters = 50, .run = benchRelayout },
+    .{ .name = "zafi_only_mark_all_dirty_grid", .iters = 50, .run = benchMarkAllDirty },
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -133,6 +140,31 @@ fn benchRelayout(io: std.Io, allocator: std.mem.Allocator, iters: usize) !u64 {
     try relayoutStep(&tree, root, leaves, &frame); // warm-up
     const start = std.Io.Clock.Timestamp.now(io, .awake);
     for (0..iters) |_| try relayoutStep(&tree, root, leaves, &frame);
+    return @intCast(start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds);
+}
+
+/// Lay out the whole 50x50 auto grid again from scratch on a retained tree, as after
+/// a theme or font change. (Taffy has no equivalent of `mark_all_dirty`.)
+fn benchMarkAllDirty(io: std.Io, allocator: std.mem.Allocator, iters: usize) !u64 {
+    var tree = zafi.Tree.init(allocator);
+    defer tree.deinit();
+    const leaves = try allocator.alloc(zafi.NodeId, 2500);
+    defer allocator.free(leaves);
+    for (leaves) |*leaf| leaf.* = try tree.new_leaf(fixedSize(5, 5));
+    const tracks: [50]zafi.GridTemplateComponent = @splat(.{ .single = .auto });
+    const root = try tree.new_with_children(.{
+        .display = .grid,
+        .grid_template_columns = &tracks,
+        .grid_template_rows = &tracks,
+        .size = .{ .width = .length(500), .height = .length(500) },
+    }, leaves);
+    const space: zafi.Size(zafi.AvailableSpace) = .{ .width = .{ .definite = 500 }, .height = .{ .definite = 500 } };
+    try tree.compute_layout(root, space);
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    for (0..iters) |_| {
+        tree.mark_all_dirty();
+        try tree.compute_layout(root, space);
+    }
     return @intCast(start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds);
 }
 
@@ -230,11 +262,42 @@ fn benchTreeCreation(allocator: std.mem.Allocator) !void {
 fn benchFlexRow(allocator: std.mem.Allocator) !void {
     var tree = zafi.Tree.init(allocator);
     defer tree.deinit();
+    try buildFlexRow(&tree, allocator, zafi.Dimension.length(10));
+}
+
+/// `flex_row_1000` with every width a `calc()` that the built-in tree resolves.
+/// (`TaffyTree` has no way to resolve calc values: it treats them as zero.)
+fn benchCalcFlexRow(allocator: std.mem.Allocator) !void {
+    const Expr = struct {
+        percent: f32,
+        px: f32,
+        fn resolve(_: ?*anyopaque, handle: *const anyopaque, basis: f32) f32 {
+            const expr: *const @This() = @ptrCast(@alignCast(handle));
+            return basis * expr.percent / 100 + expr.px;
+        }
+    };
+    const expr: Expr align(8) = .{ .percent = 0.25, .px = 5 };
+    var tree = zafi.Tree.init(allocator);
+    defer tree.deinit();
+    tree.set_calc_resolver(.{ .func = Expr.resolve });
+    try buildFlexRow(&tree, allocator, zafi.Dimension.calc(&expr));
+}
+
+/// `flex_row_1000` with the tree and all layout scratch in a caller-owned arena,
+/// released in bulk. (Taffy always allocates through the global allocator.)
+fn benchArenaFlexRow(allocator: std.mem.Allocator) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var tree = zafi.Tree.with_capacity(arena.allocator(), 1001);
+    try buildFlexRow(&tree, arena.allocator(), zafi.Dimension.length(10));
+}
+
+fn buildFlexRow(tree: *zafi.Tree, allocator: std.mem.Allocator, width: zafi.Dimension) !void {
     const children = try allocator.alloc(zafi.NodeId, 1000);
     defer allocator.free(children);
     for (children) |*child| {
         child.* = try tree.new_leaf(.{
-            .size = .{ .width = zafi.Dimension.length(10), .height = zafi.Dimension.length(10) },
+            .size = .{ .width = width, .height = zafi.Dimension.length(10) },
             .flex_grow = 1,
             .flex_shrink = 1,
             .margin = .{
@@ -250,6 +313,74 @@ fn benchFlexRow(allocator: std.mem.Allocator) !void {
         .size = .{ .width = zafi.Dimension.length(2000), .height = zafi.Dimension.length(100) },
     }, children);
     try tree.compute_layout(root, .{ .width = .{ .definite = 2000 }, .height = .{ .definite = 100 } });
+}
+
+const LanesKind = enum { uniform, dense, intrinsic };
+
+/// Deterministic pseudo-random stream shared with the Rust mirror.
+const Lcg = struct {
+    state: u32 = 12345,
+
+    fn below(self: *Lcg, limit: u32) u32 {
+        self.state = self.state *% 1103515245 +% 12345;
+        return (self.state >> 16) % limit;
+    }
+};
+
+/// Taffy's `grid_lanes` benchmark shapes: 1000 items stacked into 6 tracks.
+fn lanesScenario(comptime kind: LanesKind) ScenarioFn {
+    return struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var tree = zafi.Tree.init(allocator);
+            defer tree.deinit();
+            const children = try allocator.alloc(zafi.NodeId, 1000);
+            defer allocator.free(children);
+            var random = Lcg{};
+            for (children) |*child| {
+                var item: zafi.Style = .{ .size = .{ .width = .auto, .height = .length(@floatFromInt(40 + random.below(360))) } };
+                if (kind == .intrinsic) item.size.width = .length(@floatFromInt(40 + random.below(120)));
+                if (kind != .uniform) {
+                    const roll = random.below(100);
+                    if (roll < 25) {
+                        item.grid_column = .{ .start = .auto, .end = .{ .span = @intCast(2 + random.below(2)) } };
+                    } else if (roll < 30) {
+                        item.grid_column = .{ .start = .{ .line = @intCast(1 + random.below(6)) }, .end = .auto };
+                    }
+                }
+                child.* = try tree.new_leaf(item);
+            }
+            const T = zafi.TrackSizingFunction;
+            const auto_track: T = .auto;
+            const flexible: [6]zafi.GridTemplateComponent = @splat(.{ .single = T.from_fr(1) });
+            const intrinsic = [_]zafi.GridTemplateComponent{
+                .{ .single = auto_track },
+                .{ .single = T.from_min_max(.min_content, .min_content) },
+                .{ .single = T.from_min_max(.max_content, .max_content) },
+                .{ .single = T.from_min_max(.auto, .fr(1)) },
+                .{ .single = auto_track },
+                .{ .single = T.from_min_max(.min_content, .min_content) },
+            };
+            const root = try tree.new_with_children(.{
+                .display = .grid_lanes,
+                .size = .{ .width = .length(1200), .height = .auto },
+                .gap = .{ .width = .length(8), .height = .length(8) },
+                .grid_template_columns = if (kind == .intrinsic) &intrinsic else &flexible,
+                .grid_auto_flow = if (kind == .dense) .row_dense else .row,
+            }, children);
+            try tree.compute_layout(root, .{ .width = .max_content, .height = .max_content });
+            // Both harnesses check the same height, so they are known to do the same layout.
+            const height = (try tree.layout_of(root)).size.height;
+            const expected: f32 = switch (kind) {
+                .uniform => 38065,
+                .dense => 53725,
+                .intrinsic => 56041,
+            };
+            if (height != expected) {
+                std.debug.print("grid lanes {s}: height {d}, expected {d}\n", .{ @tagName(kind), height, expected });
+                return error.UnexpectedLanesLayout;
+            }
+        }
+    }.run;
 }
 
 fn benchFlexWrap(allocator: std.mem.Allocator) !void {

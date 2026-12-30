@@ -142,7 +142,8 @@ pub const GridAutoFlow = enum {
     column_dense,
 
     /// Taffy's `FromCss for GridAutoFlow`: up to two of `row` / `column` /
-    /// `dense` (case-sensitive; `dense` alone means `row dense`).
+    /// `dense`, ASCII case-insensitive and without repeats (`dense` alone means
+    /// `row dense`).
     pub fn from_css(p: *css.Parser) css.Error!GridAutoFlow {
         var axis: ?enum { row, column } = null;
         var dense = false;
@@ -152,11 +153,11 @@ pub const GridAutoFlow = enum {
                 p.reset(saved);
                 break;
             };
-            if (std.mem.eql(u8, ident, "row")) {
+            if (axis == null and std.ascii.eqlIgnoreCase(ident, "row")) {
                 axis = .row;
-            } else if (std.mem.eql(u8, ident, "column")) {
+            } else if (axis == null and std.ascii.eqlIgnoreCase(ident, "column")) {
                 axis = .column;
-            } else if (std.mem.eql(u8, ident, "dense")) {
+            } else if (!dense and std.ascii.eqlIgnoreCase(ident, "dense")) {
                 dense = true;
             } else return error.InvalidCss;
         }
@@ -168,6 +169,90 @@ pub const GridAutoFlow = enum {
     }
     pub fn from_str(input: []const u8) error{InvalidGridAutoFlow}!GridAutoFlow {
         return css.parse_str_entirely(input, GridAutoFlow, {}, dimension.from_css_ctx(GridAutoFlow)) catch error.InvalidGridAutoFlow;
+    }
+};
+
+/// Controls which axis of a grid lanes container has grid tracks. Items are
+/// stacked along the other ("stacking") axis.
+///
+/// Tentative name and values: <https://github.com/w3c/csswg-drafts/issues/12803>
+pub const GridLanesDirection = enum {
+    /// Taffy-compatible serde: PascalCase variant names.
+    pub const serde = serde_options;
+
+    /// Row tracks if `grid-template-columns` is `none` and `grid-template-rows` is not, else
+    /// column tracks <https://drafts.csswg.org/css-grid-3/#grid-lanes-orientation>
+    normal,
+    /// Row tracks (from `grid-template-rows`); items stack along the inline axis.
+    row,
+    /// Column tracks (from `grid-template-columns`); items stack along the block axis.
+    column,
+
+    /// Taffy's keyword parser: one ident, ASCII case-insensitive.
+    pub fn from_str(input: []const u8) error{InvalidGridLanesDirection}!GridLanesDirection {
+        return css.keyword_enum(GridLanesDirection, input, &.{
+            .{ "normal", .normal },
+            .{ "row", .row },
+            .{ "column", .column },
+        }) catch error.InvalidGridLanesDirection;
+    }
+};
+
+/// The tie threshold for grid lanes auto-placement (`fit-tolerance`).
+///
+/// Tracks whose running position is within this threshold of the shortest track are
+/// considered tied, so the placement cursor picks the first qualifying track at or after the
+/// cursor instead of backtracking for tiny differences.
+///
+/// CSS `normal` (`1em`) must be resolved by the style source since zafi has no font size;
+/// `infinite` is represented by `FitTolerance.infinite`.
+///
+/// Spec: <https://drafts.csswg.org/css-grid-3/#fit-tolerance>
+pub const FitTolerance = struct {
+    /// Taffy-compatible serde: transparent over `LengthPercentage`'s wire bits.
+    pub const zerdeSerialize = serde_serialize;
+    pub const zerdeDeserialize = serde_deserialize;
+
+    value: compact_length.CompactLength,
+
+    /// Zero tie threshold (only exact ties are considered equal).
+    pub const zero: FitTolerance = .length(0);
+    /// Infinite tie threshold (`fit-tolerance: infinite`): items are placed in cursor order.
+    pub const infinite: FitTolerance = .length(std.math.inf(f32));
+
+    /// An absolute length tie threshold.
+    pub fn length(value: f32) FitTolerance {
+        return .{ .value = compact_length.CompactLength.length(value) };
+    }
+    /// A percentage tie threshold relative to the grid-axis content box (in `[0.0, 1.0]`).
+    pub fn percent(value: f32) FitTolerance {
+        return .{ .value = compact_length.CompactLength.percent(value) };
+    }
+    /// A `calc()` tie threshold, resolved by the host's calc resolver.
+    pub fn calc(handle: *const anyopaque) FitTolerance {
+        return .{ .value = compact_length.CompactLength.calc(handle) };
+    }
+    pub fn from_length_percentage(value: dimension.LengthPercentage) FitTolerance {
+        return .{ .value = value.value };
+    }
+    pub fn into_length_percentage(self: FitTolerance) dimension.LengthPercentage {
+        return .{ .value = self.value };
+    }
+    pub fn is_zero(self: FitTolerance) bool {
+        return self.value.tag() == .length and self.value.value() == 0;
+    }
+
+    /// Taffy's `FromCss for FitTolerance`: `infinite`, `<n>px` or `<n>%`.
+    pub fn from_css(p: *css.Parser) css.Error!FitTolerance {
+        const saved = p.state();
+        if (p.expect_ident()) |ident| {
+            if (std.ascii.eqlIgnoreCase(ident, "infinite")) return .infinite;
+        } else |_| {}
+        p.reset(saved);
+        return from_length_percentage(try dimension.LengthPercentage.from_css(p));
+    }
+    pub fn from_str(input: []const u8) error{InvalidFitTolerance}!FitTolerance {
+        return css.parse_str_entirely(input, FitTolerance, {}, dimension.from_css_ctx(FitTolerance)) catch error.InvalidFitTolerance;
     }
 };
 
@@ -237,20 +322,22 @@ pub const GridPlacement = union(enum) {
     named_span: NamedSpan,
 
     /// Taffy's `FromCss for GridPlacement`: `auto`, or any order of an
-    /// optional `span`, a non-zero integer and a line name. Names borrow from
-    /// the input. Numbers saturate to the i16 / u16 range.
+    /// non-zero integer and a line name, with an optional `span` before or
+    /// after the pair. A span needs a positive integer or a name. Keywords are
+    /// ASCII case-insensitive. Names borrow from the input. Numbers saturate to the i16 / u16 range.
     pub fn from_css(p: *css.Parser) css.Error!GridPlacement {
         var span = false;
         var number: ?i32 = null;
         var ident: ?[]const u8 = null;
         while (!p.is_exhausted()) {
             switch (try p.next()) {
-                .ident => |name| if (std.mem.eql(u8, name, "auto")) {
+                .ident => |name| if (std.ascii.eqlIgnoreCase(name, "auto")) {
                     if (span or number != null or ident != null) return error.InvalidCss;
                     try p.expect_exhausted();
                     return .auto;
-                } else if (std.mem.eql(u8, name, "span")) {
-                    if (span) return error.InvalidCss;
+                } else if (std.ascii.eqlIgnoreCase(name, "span")) {
+                    // The number and name form one group: `span` may precede or follow it.
+                    if (span or ((number != null or ident != null) and !p.is_exhausted())) return error.InvalidCss;
                     span = true;
                 } else {
                     if (ident != null) return error.InvalidCss;
@@ -265,6 +352,9 @@ pub const GridPlacement = union(enum) {
             }
         }
         if (span) {
+            if (number) |n| {
+                if (n < 0) return error.InvalidCss;
+            } else if (ident == null) return error.InvalidCss;
             const count: u16 = if (number) |n| saturating_u16(n) else 0;
             return if (ident) |name| .{ .named_span = .{ .name = name, .count = count } } else .{ .span = count };
         }
@@ -566,8 +656,8 @@ pub const MinTrackSizingFunction = struct {
     /// Taffy's `FromCss for MinTrackSizingFunction`.
     pub fn from_css(p: *css.Parser) css.Error!MinTrackSizingFunction {
         return switch (try p.next()) {
-            .percentage => |pc| percent(pc.unit_value),
-            .dimension => |d| if (std.mem.eql(u8, d.unit, "px")) length(d.value) else error.InvalidCss,
+            .percentage => |pc| if (pc.unit_value >= 0) percent(pc.unit_value) else error.InvalidCss,
+            .dimension => |d| if (std.mem.eql(u8, d.unit, "px") and d.value >= 0) length(d.value) else error.InvalidCss,
             .ident => |ident| if (std.mem.eql(u8, ident, "auto"))
                 .auto
             else if (std.mem.eql(u8, ident, "min-content"))
@@ -733,10 +823,10 @@ pub const MaxTrackSizingFunction = struct {
     /// Taffy's `FromCss for MaxTrackSizingFunction`.
     pub fn from_css(p: *css.Parser) css.Error!MaxTrackSizingFunction {
         return switch (try p.next()) {
-            .percentage => |pc| percent(pc.unit_value),
-            .dimension => |d| if (std.mem.eql(u8, d.unit, "px"))
+            .percentage => |pc| if (pc.unit_value >= 0) percent(pc.unit_value) else error.InvalidCss,
+            .dimension => |d| if (std.mem.eql(u8, d.unit, "px") and d.value >= 0)
                 length(d.value)
-            else if (std.mem.eql(u8, d.unit, "fr") and !std.math.signbit(d.value))
+            else if (std.mem.eql(u8, d.unit, "fr") and d.value >= 0)
                 fr(d.value)
             else
                 error.InvalidCss,
@@ -757,8 +847,8 @@ pub const MaxTrackSizingFunction = struct {
     }
     fn fit_content_arg(_: void, p: *css.Parser) css.Error!MaxTrackSizingFunction {
         return switch (try p.next()) {
-            .percentage => |pc| fit_content_percent(pc.unit_value),
-            .dimension => |d| if (std.mem.eql(u8, d.unit, "px")) fit_content_length(d.value) else error.InvalidCss,
+            .percentage => |pc| if (pc.unit_value >= 0) fit_content_percent(pc.unit_value) else error.InvalidCss,
+            .dimension => |d| if (std.mem.eql(u8, d.unit, "px") and d.value >= 0) fit_content_length(d.value) else error.InvalidCss,
             else => error.InvalidCss,
         };
     }
@@ -1311,4 +1401,50 @@ test "review: deeply nested brackets overflow the stack" {
     defer a.free(input);
     @memset(input, '[');
     try std.testing.expectError(error.InvalidGridSyntax, GridTemplateComponents.from_str(a, input));
+}
+
+test "GridAutoFlow parsing is case-insensitive and rejects repeats" {
+    const testing = std.testing;
+    const ok = [_]struct { []const u8, GridAutoFlow }{
+        .{ "row", .row },             .{ "column", .column },
+        .{ "dense", .row_dense },     .{ "row DENSE", .row_dense },
+        .{ "DeNsE COLUMN", .column_dense }, .{ "column dense", .column_dense },
+    };
+    for (ok) |case| try testing.expectEqual(case[1], try GridAutoFlow.from_str(case[0]));
+    for ([_][]const u8{ "row column", "column row", "row row", "column column", "dense dense", "row dense dense" }) |value|
+        try testing.expectError(error.InvalidGridAutoFlow, GridAutoFlow.from_str(value));
+}
+
+test "GridPlacement span grammar" {
+    const testing = std.testing;
+    for ([_][]const u8{ "span", "span -1", "-2 span", "span 0", "span -1 Label", "Label span 2", "2 span Label" }) |value|
+        try testing.expectError(error.InvalidGridPlacement, GridPlacement.from_str(value));
+    try testing.expectEqualDeep(@as(GridPlacement, .auto), try GridPlacement.from_str("AUTO"));
+    try testing.expectEqualDeep(GridPlacement{ .line = -2 }, try GridPlacement.from_str("-2"));
+    try testing.expectEqualDeep(GridPlacement{ .span = 2 }, try GridPlacement.from_str("2 SpAn"));
+    try testing.expectEqualDeep(GridPlacement{ .named_span = .{ .name = "Label", .count = 0 } }, try GridPlacement.from_str("span Label"));
+    for ([_][]const u8{ "SPAN Label 2", "2 Label span" }) |value|
+        try testing.expectEqualDeep(GridPlacement{ .named_span = .{ .name = "Label", .count = 2 } }, try GridPlacement.from_str(value));
+}
+
+test "track sizes must be non-negative" {
+    for ([_][]const u8{
+        "-10px", "-1%", "-1fr", "minmax(-10px, auto)", "minmax(-1%, auto)", "minmax(auto, -5%)", "fit-content(-10px)", "fit-content(-5%)",
+    }) |value| {
+        if (TrackSizingFunction.from_str(value)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    for ([_][]const u8{ "0px", "0%", "-0fr", "minmax(0px, 1fr)", "fit-content(0%)" }) |value| _ = try TrackSizingFunction.from_str(value);
+}
+
+test "FitTolerance and GridLanesDirection parsing" {
+    const testing = std.testing;
+    try testing.expectEqual(FitTolerance.infinite, try FitTolerance.from_str("infinite"));
+    try testing.expectEqual(FitTolerance.infinite, try FitTolerance.from_str("INFINITE"));
+    try testing.expectEqual(FitTolerance.length(15), try FitTolerance.from_str("15px"));
+    try testing.expectEqual(FitTolerance.percent(0.25), try FitTolerance.from_str("25%"));
+    for ([_][]const u8{ "normal", "infinite 10px" }) |value|
+        try testing.expectError(error.InvalidFitTolerance, FitTolerance.from_str(value));
+    try testing.expectError(error.InvalidDimension, dimension.LengthPercentage.from_str("infinite"));
+    try testing.expectEqual(GridLanesDirection.column, try GridLanesDirection.from_str("Column"));
+    try testing.expectError(error.InvalidGridLanesDirection, GridLanesDirection.from_str("dense"));
 }

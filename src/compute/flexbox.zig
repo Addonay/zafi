@@ -285,31 +285,33 @@ pub fn compute_flexbox_layout(comptime Tree: type, tree_ref: *Tree, node_id: Nod
         known_dimensions,
         math.optional_size_maybe_max(optional_size_or(min_max_definite_size, clamped_style_size), to_optional_size(padding_border_sum)));
 
-    // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
-    // is ComputeSize (and thus the container's size is all that we're interested in)
-    if (inputs.run_mode == .compute_size) {
-        if (styled_based_known_dimensions.width) |width| {
-            if (styled_based_known_dimensions.height) |height| {
-                return layout.LayoutOutput.from_outer_size(.{ .width = width, .height = height });
+    // Skip layout when both dimensions are known, or when only the known width was requested.
+    if (inputs.run_mode == .compute_size and styled_based_known_dimensions.width != null and
+        (styled_based_known_dimensions.height != null or inputs.axis == .horizontal))
+    {
+        const dir = node_style.get(.flex_direction);
+        var size = geometry.F32Size{
+            .width = styled_based_known_dimensions.width.?,
+            .height = styled_based_known_dimensions.height orelse 0.0,
+        };
+        if (styled_based_known_dimensions.cross(dir)) |cross| {
+            var inset = padding.add(border);
+            var gutter: f32 = 0.0;
+            if (node_style.get(.overflow).main(dir) == .scroll) {
+                gutter = node_style.get(.scrollbar_width);
+                if (dir.is_row()) {
+                    inset.bottom += gutter;
+                } else if (node_style.get(.direction).is_rtl()) {
+                    inset.left += gutter;
+                } else {
+                    inset.right += gutter;
+                }
             }
+            // Match full layout's rounding when subtracting the scrollbar gutter.
+            const floor = inset.cross_axis_sum(dir) - gutter;
+            size.set_cross(dir, math.f32_max(math.f32_maybe_clamp(cross, min_size.cross(dir), max_size.cross(dir)), floor));
         }
-
-        // We can also short-circuit if the width is known and only the width has been requested.
-        if (inputs.axis == .horizontal) {
-            if (styled_based_known_dimensions.width) |width| {
-                return layout.LayoutOutput.from_outer_size(.{ .width = width, .height = 0.0 });
-            }
-        }
-    }
-
-    // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
-    // is ComputeSize (and thus the container's size is all that we're interested in)
-    if (inputs.run_mode == .compute_size) {
-        if (styled_based_known_dimensions.width) |width| {
-            if (styled_based_known_dimensions.height) |height| {
-                return layout.LayoutOutput.from_outer_size(.{ .width = width, .height = height });
-            }
-        }
+        return layout.LayoutOutput.from_outer_size(size);
     }
 
     // Normalize the definiteness flags: they only apply to dimensions which were passed in as known
@@ -399,11 +401,7 @@ fn compute_preliminary(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, in
 
     // If container size is undefined, determine the container's main size
     // and then re-resolve gaps based on newly determined size
-    if (constants.node_inner_size.main(constants.dir)) |inner_main_size| {
-        const outer_main_size = inner_main_size + constants.content_box_inset.main_axis_sum(constants.dir);
-        constants.inner_container_size.set_main(constants.dir, inner_main_size);
-        constants.container_size.set_main(constants.dir, outer_main_size);
-    } else {
+    if (constants.node_outer_size.main(constants.dir) == null) {
         // Sets constants.container_size and constants.outer_container_size
         try determine_container_main_size(Tree, tree_ref, available_space, flex_lines, &constants);
         constants.node_inner_size.set_main(constants.dir, constants.inner_container_size.main(constants.dir));
@@ -589,11 +587,7 @@ fn compute_empty_container_layout(comptime Tree: type, tree_ref: *Tree, node_id:
     const available_space = determine_available_space(known_dimensions, inputs.available_space, constants);
     const no_lines: []FlexLine = &.{};
 
-    if (constants.node_inner_size.main(constants.dir)) |inner_main_size| {
-        const outer_main_size = inner_main_size + constants.content_box_inset.main_axis_sum(constants.dir);
-        constants.inner_container_size.set_main(constants.dir, inner_main_size);
-        constants.container_size.set_main(constants.dir, outer_main_size);
-    } else {
+    if (constants.node_outer_size.main(constants.dir) == null) {
         // Sets constants.container_size and constants.outer_container_size
         try determine_container_main_size(Tree, tree_ref, available_space, no_lines, constants);
         constants.node_inner_size.set_main(constants.dir, constants.inner_container_size.main(constants.dir));
@@ -836,8 +830,11 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
         .height = node_style.get(.gap).height.resolve(node_inner_size.height orelse 0),
     };
 
-    const container_size = geometry.SIZE_F32_ZERO;
-    const inner_container_size = geometry.SIZE_F32_ZERO;
+    // Keep the known outer main size rather than reconstructing it from the inner size.
+    var container_size = geometry.SIZE_F32_ZERO;
+    container_size.set_main(dir, node_outer_size.main(dir) orelse 0.0);
+    var inner_container_size = geometry.SIZE_F32_ZERO;
+    inner_container_size.set_main(dir, node_inner_size.main(dir) orelse 0.0);
 
     return AlgoConstants{
         .dir = dir,
@@ -1815,17 +1812,33 @@ fn container_max_content_size(comptime Tree: type, tree_ref: *Tree, available_sp
             // let flex_fraction = line_flex_fraction;
 
             const flex_contribution: f32 = if (item.content_flex_fraction > 0.0)
-                math.f32_max(1.0, item.flex_grow) * flex_fraction
+                // The spec scales the contribution by a fractional grow factor. Web content relies on
+                // factors below 1 being treated as 1, so only a factor of exactly 0 removes it.
+                (if (item.flex_grow == 0.0) 0.0 else math.f32_max(1.0, item.flex_grow) * flex_fraction)
             else if (item.content_flex_fraction < 0.0) blk: {
                 const scaled_shrink_factor = math.f32_max(1.0, item.flex_shrink) * item.inner_flex_basis;
                 if (scaled_shrink_factor == 0.0) break :blk 0.0;
                 break :blk scaled_shrink_factor * flex_fraction;
             } else 0.0;
-            const size = item.flex_basis + flex_contribution;
+            // CSS Flexbox 9.9.1 step 4: clamp by the max main size floored by the min main size.
+            const size = math.f32_maybe_clamp(
+                item.flex_basis + flex_contribution,
+                item.resolved_minimum_main_size,
+                item.max_size.main(constants.dir));
             item.outer_target_size.set_main(constants.dir, size);
             item.target_size.set_main(constants.dir, size);
             const outer_size = size + item.margin.main_axis_sum(constants.dir);
-            if (floor_by_largest_item) largest_item_size = math.f32_max(largest_item_size, outer_size);
+            if (floor_by_largest_item) {
+                // This floor is not in the spec: it exists for web compatibility, where a wrapping row
+                // is never narrower than an item's content contribution. It therefore ignores both the
+                // grow factor and the min/max clamp applied to `size` above.
+                const unclamped_contribution = if (flex_fraction > 0.0)
+                    math.f32_max(1.0, item.flex_grow) * flex_fraction
+                else
+                    flex_contribution;
+                const unclamped_size = item.flex_basis + unclamped_contribution + item.margin.main_axis_sum(constants.dir);
+                largest_item_size = math.f32_max(largest_item_size, unclamped_size);
+            }
             item_main_size_sum += outer_size;
         }
 
@@ -1942,11 +1955,11 @@ inline fn resolve_flexible_lengths(line: *FlexLine, constants: *const AlgoConsta
 
         const free_space: f32 = if (growing and sum_flex_grow < 1.0)
             math.f32_maybe_min(
-                initial_free_space * sum_flex_grow - total_main_axis_gap,
+                initial_free_space * sum_flex_grow,
                 math.maybe_sub(constants.node_inner_size.main(constants.dir), used_space))
         else if (shrinking and sum_flex_shrink < 1.0)
             math.f32_maybe_max(
-                initial_free_space * sum_flex_shrink - total_main_axis_gap,
+                initial_free_space * sum_flex_shrink,
                 math.maybe_sub(constants.node_inner_size.main(constants.dir), used_space))
         else
             math.maybe_sub(constants.node_inner_size.main(constants.dir), used_space) orelse (used_flex_factor - used_space);
@@ -2071,7 +2084,7 @@ inline fn determine_hypothetical_cross_size(comptime Tree: type, tree_ref: *Tree
         const transferred_min_cross = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(constants.dir);
         const transferred_max_cross = child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(constants.dir);
 
-        const child_cross = math.maybe_max(
+        var child_cross = math.maybe_max(
             math.option_maybe_clamp(child.size.cross(constants.dir), transferred_min_cross, transferred_max_cross),
             padding_border_sum);
 
@@ -2086,8 +2099,8 @@ inline fn determine_hypothetical_cross_size(comptime Tree: type, tree_ref: *Tree
 
         // A cross size that is a sizing keyword (min-content, max-content, fit-content,
         // fit-content(...)) determines the available space constraint the item is measured under.
-        // The `stretch` keyword is not resolved here: it stretches to the flex line, which is
-        // handled in `determine_used_cross_size`
+        // A definite stretch-fit cross size participates in the hypothetical measurement. Final
+        // stretching uses the flex line in `determine_used_cross_size` and may grow beyond this size.
         const cross_stretch_size = math.maybe_max(
             math.option_maybe_sub(
                 if (constants.node_inner_size.cross(constants.dir)) |val| constants.divided_cross_space(val) else null,
@@ -2098,7 +2111,11 @@ inline fn determine_hypothetical_cross_size(comptime Tree: type, tree_ref: *Tree
             cross_stretch_size,
             constants.node_inner_size.cross(constants.dir))) |resolution| switch (resolution) {
             .measure => |available| child_available_cross = available,
-            .exact => {},
+            // Like the final stretched size in `determine_used_cross_size`, a stretch-fit size is
+            // not clamped by min/max sizes transferred through the aspect ratio
+            .exact => |size| child_cross = math.maybe_max(
+                math.option_maybe_clamp(size, child.min_size.cross(constants.dir), child.max_size.cross(constants.dir)),
+                padding_border_sum),
         };
 
         // An auto cross size of an item with a preferred aspect ratio is
@@ -3457,38 +3474,38 @@ fn Resolvers(comptime with_calc: bool) type {
         /// `Rect<LengthPercentage>` resolved against a scalar basis (all four edges use it).
         pub inline fn resolve_length_rect(value: Rect(LengthPercentage), basis: ?f32) Rect(f32) {
             return .{
-                .left = Self.resolve_length_value(value.left, basis) orelse 0,
-                .right = Self.resolve_length_value(value.right, basis) orelse 0,
-                .top = Self.resolve_length_value(value.top, basis) orelse 0,
-                .bottom = Self.resolve_length_value(value.bottom, basis) orelse 0,
+                .left = Self.resolve_length_value(value.left, basis orelse 0) orelse 0,
+                .right = Self.resolve_length_value(value.right, basis orelse 0) orelse 0,
+                .top = Self.resolve_length_value(value.top, basis orelse 0) orelse 0,
+                .bottom = Self.resolve_length_value(value.bottom, basis orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentage>` resolved against a `Size` context (horizontal edges use width,
         /// vertical edges use height).
         pub inline fn resolve_length_rect_size(value: Rect(LengthPercentage), size: Size(?f32)) Rect(f32) {
             return .{
-                .left = Self.resolve_length_value(value.left, size.width) orelse 0,
-                .right = Self.resolve_length_value(value.right, size.width) orelse 0,
-                .top = Self.resolve_length_value(value.top, size.height) orelse 0,
-                .bottom = Self.resolve_length_value(value.bottom, size.height) orelse 0,
+                .left = Self.resolve_length_value(value.left, size.width orelse 0) orelse 0,
+                .right = Self.resolve_length_value(value.right, size.width orelse 0) orelse 0,
+                .top = Self.resolve_length_value(value.top, size.height orelse 0) orelse 0,
+                .bottom = Self.resolve_length_value(value.bottom, size.height orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentageAuto>::resolve_or_zero` against a scalar basis.
         pub inline fn resolve_auto_rect(value: Rect(LengthPercentageAuto), basis: ?f32) Rect(f32) {
             return .{
-                .left = Self.resolve_auto_value(value.left, basis) orelse 0,
-                .right = Self.resolve_auto_value(value.right, basis) orelse 0,
-                .top = Self.resolve_auto_value(value.top, basis) orelse 0,
-                .bottom = Self.resolve_auto_value(value.bottom, basis) orelse 0,
+                .left = Self.resolve_auto_value(value.left, basis orelse 0) orelse 0,
+                .right = Self.resolve_auto_value(value.right, basis orelse 0) orelse 0,
+                .top = Self.resolve_auto_value(value.top, basis orelse 0) orelse 0,
+                .bottom = Self.resolve_auto_value(value.bottom, basis orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentageAuto>::resolve_or_zero` against a `Size` context.
         pub inline fn resolve_auto_size_size(value: Rect(LengthPercentageAuto), size: Size(?f32)) Rect(f32) {
             return .{
-                .left = Self.resolve_auto_value(value.left, size.width) orelse 0,
-                .right = Self.resolve_auto_value(value.right, size.width) orelse 0,
-                .top = Self.resolve_auto_value(value.top, size.height) orelse 0,
-                .bottom = Self.resolve_auto_value(value.bottom, size.height) orelse 0,
+                .left = Self.resolve_auto_value(value.left, size.width orelse 0) orelse 0,
+                .right = Self.resolve_auto_value(value.right, size.width orelse 0) orelse 0,
+                .top = Self.resolve_auto_value(value.top, size.height orelse 0) orelse 0,
+                .bottom = Self.resolve_auto_value(value.bottom, size.height orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentageAuto>::maybe_resolve` against a scalar basis, keeping `auto` as `None`.

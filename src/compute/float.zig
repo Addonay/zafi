@@ -69,17 +69,33 @@ pub const PlacedFloatedBox = struct {
     y: f32 = 0,
 };
 
+/// The insets of a segment that no float occupies. A containing block can extend beyond
+/// the BFC, so a real float edge can have a zero or negative inset. An empty side must
+/// leave any such inset unchanged when combining segments with `max`.
+const NO_FLOATS = [2]f32{ -std.math.inf(f32), -std.math.inf(f32) };
+
+/// Whether a float occupies horizontal space on this side.
+inline fn has_float(insets: [2]f32, side: usize) bool {
+    return insets[side] != -std.math.inf(f32);
+}
+
+/// Whether either edge of `insets` would narrow the space left by `other`.
+inline fn narrows(insets: [2]f32, other: [2]f32) bool {
+    return insets[0] > other[0] or insets[1] > other[1];
+}
+
+inline fn max_insets(a: [2]f32, b: [2]f32) [2]f32 {
+    return .{ @max(a[0], b[0]), @max(a[1], b[1]) };
+}
+
 /// A non-overlapping horizontal segment of the Block Formatting Context container
 pub const Segment = struct {
     /// The vertical start and end points of the segment
     y_start: f32 = 0,
     y_end: f32 = 0,
+    /// Only the edges of floats occupying this segment, relative to the BFC.
     /// Left inset in slot 0. Right inset in slot 1.
-    insets: [2]f32 = .{ 0, 0 },
-    /// Whether a float actually occupies the left (slot 0) / right (slot 1) inset.
-    /// The insets of a segment created for a float are seeded with the float's containing
-    /// block insets on both sides, so a non-zero inset alone does not imply a float.
-    has_float: [2]bool = .{ false, false },
+    insets: [2]f32 = NO_FLOATS,
 
     /// Whether the segment can fit the passed floated box (in the horizontal axis)
     ///
@@ -109,8 +125,8 @@ fn float_fits_horizontally(width: f32, direction: style.float.FloatDirection, bf
     const lead = @backingInt(direction);
     const trail = 1 - lead;
     const x_inset = @max(float_insets[lead], cb_insets[lead]);
-    const fits_opposite_floats = float_insets[trail] == 0.0 or x_inset + width <= bfc_width - float_insets[trail] + FIT_TOLERANCE;
-    const fits_containing_block = float_insets[lead] == 0.0 or x_inset + width <= bfc_width - cb_insets[trail] + FIT_TOLERANCE;
+    const fits_opposite_floats = !has_float(float_insets, trail) or x_inset + width <= bfc_width - float_insets[trail] + FIT_TOLERANCE;
+    const fits_containing_block = !has_float(float_insets, lead) or x_inset + width <= bfc_width - cb_insets[trail] + FIT_TOLERANCE;
     return fits_opposite_floats and fits_containing_block;
 }
 
@@ -124,7 +140,7 @@ const FloatFitter = struct {
     /// The total height of the set of segments currently being considered
     slot_height: f64,
     /// The union of the float insets of the set of segments currently being considered
-    float_insets: [2]f32 = .{ 0, 0 },
+    float_insets: [2]f32 = NO_FLOATS,
     /// The insets of the box's containing block from the edges of the Block Formatting Context
     cb_insets: [2]f32,
 
@@ -137,8 +153,7 @@ const FloatFitter = struct {
 
     /// Union the insets of another segment. This is a "max" of the insets on each side.
     fn union_insets(self: *FloatFitter, insets: [2]f32) void {
-        self.float_insets[0] = @max(self.float_insets[0], insets[0]);
-        self.float_insets[1] = @max(self.float_insets[1], insets[1]);
+        self.float_insets = max_insets(self.float_insets, insets);
     }
 
     /// The inset from the edge of the BFC (on the side the box is floated towards) that the
@@ -239,14 +254,12 @@ pub const FloatContext = struct {
         const old_start = self.segments.items[idx].y_start;
         const old_end = self.segments.items[idx].y_end;
         const old_insets = self.segments.items[idx].insets;
-        const old_has_float = self.segments.items[idx].has_float;
         std.debug.assert(old_start <= divide_at_y and divide_at_y < old_end and old_start != divide_at_y);
         self.segments.items[idx].y_end = divide_at_y;
         self.segments.insert(self.allocator, idx + 1, .{
             .y_start = divide_at_y,
             .y_end = old_end,
             .insets = old_insets,
-            .has_float = old_has_float,
         }) catch @panic("Taffy float segment allocation failed");
     }
 
@@ -325,13 +338,13 @@ pub const FloatContext = struct {
         const hwm: usize = switch (clear) {
             .left => blk: {
                 const left_end = self.last_placed_floats[0].end;
-                break :blk @max(float_start, left_end + 1);
+                break :blk @max(float_start, left_end);
             },
             .right => blk: {
                 const right_end = self.last_placed_floats[1].end;
-                break :blk @max(float_start, right_end + 1);
+                break :blk @max(float_start, right_end);
             },
-            .both => @max(self.last_placed_floats[0].end, self.last_placed_floats[1].end) + 1,
+            .both => @max(self.last_placed_floats[0].end, self.last_placed_floats[1].end),
             .none => float_start,
         };
 
@@ -428,16 +441,17 @@ pub const FloatContext = struct {
             // margin.
             const last_y_end = if (self.segments.items.len > 0) self.segments.items[self.segments.items.len - 1].y_end else -std.math.inf(f32);
             if (start_y > last_y_end) {
-                self.segments.append(self.allocator, .{ .y_start = last_y_end, .y_end = start_y, .insets = .{ 0.0, 0.0 }, .has_float = .{ false, false } }) catch @panic("Taffy float segment allocation failed");
+                self.segments.append(self.allocator, .{ .y_start = last_y_end, .y_end = start_y }) catch @panic("Taffy float segment allocation failed");
             }
 
             const new_start_y = @max(last_y_end, start_y);
 
-            var insets = containing_block_insets;
-            insets[slot] += floated_box.width;
-            var has_float = [2]bool{ false, false };
-            has_float[slot] = true;
-            self.segments.append(self.allocator, .{ .y_start = new_start_y, .y_end = new_start_y + floated_box.height, .insets = insets, .has_float = has_float }) catch @panic("Taffy float segment allocation failed");
+            // A float whose margin box has no width takes up no horizontal space, so nothing has
+            // to avoid it. It still gets a segment so that it affects `clear` and the placement
+            // of later floats.
+            var insets = NO_FLOATS;
+            if (floated_box.width > 0) insets[slot] = placement.placed_inset + floated_box.width;
+            self.segments.append(self.allocator, .{ .y_start = new_start_y, .y_end = new_start_y + floated_box.height, .insets = insets }) catch @panic("Taffy float segment allocation failed");
 
             // Update last_placed_float
             const new_start_idx = self.segments.items.len - 1;
@@ -449,7 +463,7 @@ pub const FloatContext = struct {
                 .width = floated_box.width,
                 .height = floated_box.height,
                 .y = new_start_y,
-                .x_inset = containing_block_insets[slot],
+                .x_inset = placement.placed_inset,
             };
         }
 
@@ -479,7 +493,7 @@ pub const FloatContext = struct {
             const last_y_end = self.segments.items[self.segments.items.len - 1].y_end;
             const end_y = start_y + floated_box.height;
             if (end_y > last_y_end) {
-                self.segments.append(self.allocator, .{ .y_start = last_y_end, .y_end = end_y, .insets = containing_block_insets, .has_float = .{ false, false } }) catch @panic("Taffy float segment allocation failed");
+                self.segments.append(self.allocator, .{ .y_start = last_y_end, .y_end = end_y, }) catch @panic("Taffy float segment allocation failed");
             }
             break :blk self.segments.items.len - 1;
         } else blk: {
@@ -505,12 +519,13 @@ pub const FloatContext = struct {
             break :blk e;
         };
 
-        // Update inset for the range of segments that the float is placed in
-        const placed_inset_plus_width = placement.placed_inset + floated_box.width;
-        var segment_index = resolved_start_idx;
-        while (segment_index <= end_idx_final) : (segment_index += 1) {
-            self.segments.items[segment_index].insets[slot] = placed_inset_plus_width;
-            self.segments.items[segment_index].has_float[slot] = true;
+        // Update inset for the range of segments that the float is placed in (a float whose
+        // margin box has no width takes up no horizontal space, so it leaves the insets alone)
+        if (floated_box.width > 0) {
+            const placed_inset_plus_width = placement.placed_inset + floated_box.width;
+            for (self.segments.items[resolved_start_idx .. end_idx_final + 1]) |*segment| {
+                segment.insets[slot] = placed_inset_plus_width;
+            }
         }
 
         // Update last_placed_float
@@ -581,7 +596,7 @@ pub const FloatContext = struct {
 
         // The min starting segment index
         const at_least = if (after) |idx| idx + 1 else 0;
-        const hwm = @max(at_least, if (self.cleared_segment(clear)) |idx| idx + 1 else 0);
+        const hwm = @max(at_least, self.cleared_segment(clear) orelse 0);
 
         const start_idx: usize = blk: {
             if (hwm >= self.segments.items.len) break :blk self.segments.items.len;
@@ -602,7 +617,7 @@ pub const FloatContext = struct {
                 if (lower.y_start < end_y) {
                     inset_left = @max(inset_left, lower.insets[0]);
                     inset_right = @max(inset_right, lower.insets[1]);
-                } else if (lower.insets[0] > inset_left or lower.insets[1] > inset_right) {
+                } else if (narrows(lower.insets, .{ inset_left, inset_right })) {
                     slot_height = lower.y_start - y;
                     break;
                 }
@@ -618,7 +633,7 @@ pub const FloatContext = struct {
         return ContentSlot{
             .segment_id = null,
             .x = containing_block_insets[0],
-            .y = clamped_min_y,
+            .y = @max(self.segments.items[self.segments.items.len - 1].y_end, clamped_min_y),
             .width = self.available_width - containing_block_insets[0] - containing_block_insets[1],
             .height = std.math.inf(f32),
         };
@@ -670,7 +685,7 @@ pub const FloatContext = struct {
 
         // The min starting segment index
         const at_least = if (after) |idx| idx + 1 else 0;
-        const hwm = @max(at_least, if (self.cleared_segment(clear)) |idx| idx + 1 else 0);
+        const hwm = @max(at_least, self.cleared_segment(clear) orelse 0);
 
         const start_idx: usize = blk: {
             if (hwm >= self.segments.items.len) break :blk self.segments.items.len;
@@ -681,17 +696,15 @@ pub const FloatContext = struct {
         };
 
         if (start_idx < self.segments.items.len) {
-            var segment = self.segments.items[start_idx];
+            const segment = self.segments.items[start_idx];
             const y = @max(segment.y_start, clamped_min_y);
             const end_y = y + min_height;
+            var insets = segment.insets;
             var slot_height = std.math.inf(f32);
             for (self.segments.items[start_idx + 1 ..]) |lower| {
                 if (lower.y_start < end_y) {
-                    segment.insets = .{ @max(segment.insets[0], lower.insets[0]), @max(segment.insets[1], lower.insets[1]) };
-                    segment.has_float = .{ segment.has_float[0] or lower.has_float[0], segment.has_float[1] or lower.has_float[1] };
-                } else if (lower.insets[0] > segment.insets[0] or lower.insets[1] > segment.insets[1] or
-                    (lower.has_float[0] and !segment.has_float[0]) or (lower.has_float[1] and !segment.has_float[1]))
-                {
+                    insets = max_insets(insets, lower.insets);
+                } else if (narrows(lower.insets, insets)) {
                     slot_height = lower.y_start - y;
                     break;
                 }
@@ -701,20 +714,32 @@ pub const FloatContext = struct {
                 .rtl => 1,
             };
             const trail = 1 - lead;
-            const has_lead_float = segment.has_float[lead];
-            const has_trail_float = segment.has_float[trail];
+            const has_lead_float = has_float(insets, lead);
+            const has_trail_float = has_float(insets, trail);
             var fit_insets = [2]f32{ 0.0, 0.0 };
             var stretch_insets = [2]f32{ 0.0, 0.0 };
-            fit_insets[lead] = if (has_lead_float) @max(segment.insets[lead], margin_insets[lead]) else margin_insets[lead];
+            // A negative margin on the side without a float does not widen the space beside a float
+            // on the other side: the box stays within the containing block edge there, and moves
+            // below the float if its border box no longer fits
+            fit_insets[lead] = if (has_lead_float)
+                @max(insets[lead], margin_insets[lead])
+            else if (has_trail_float)
+                @max(margin_insets[lead], containing_block_insets[lead])
+            else
+                margin_insets[lead];
             stretch_insets[lead] = fit_insets[lead];
             fit_insets[trail] = if (has_trail_float)
-                @max(segment.insets[trail], containing_block_insets[trail])
+                @max(insets[trail], containing_block_insets[trail])
+            else if (has_lead_float)
+                containing_block_insets[trail]
             else
                 // A positive trailing margin may overflow the containing block edge (it does
                 // not affect fit), but a negative one widens the space for the border box
                 @min(margin_insets[trail], containing_block_insets[trail]);
             stretch_insets[trail] = if (has_trail_float)
-                @max(segment.insets[trail], margin_insets[trail])
+                @max(insets[trail], margin_insets[trail])
+            else if (has_lead_float)
+                @max(margin_insets[trail], containing_block_insets[trail])
             else
                 margin_insets[trail];
             return BfcSlot{

@@ -25,6 +25,14 @@ pub const AbsoluteAxis = enum {
             .vertical => .horizontal,
         };
     }
+
+    /// The abstract axis, assuming a horizontal writing mode (as `as_abs_naive`).
+    pub fn as_abstract_naive(self: AbsoluteAxis) AbstractAxis {
+        return switch (self) {
+            .horizontal => .inline_axis,
+            .vertical => .block,
+        };
+    }
 };
 
 /// The CSS abstract axis.

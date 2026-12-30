@@ -52,6 +52,56 @@ pub fn compute_leaf_layout_unmeasured(
     return computeLeafLayout(inputs, style.view.of(node_style), null, null, false);
 }
 
+/// Resolved constraints for the preferred and used sizes of a leaf.
+const LeafSizing = struct {
+    /// Minimum border-box size.
+    min_size: OptionalSize,
+    /// Maximum border-box size.
+    max_size: OptionalSize,
+    /// Padding and border floor, even if it exceeds the maximum.
+    padding_border: F32Size,
+    /// Inset to the box that the aspect ratio applies to.
+    box_sizing_adjustment: F32Size,
+    /// Preferred width-to-height ratio.
+    aspect_ratio: ?f32,
+
+    /// Merge caller and style dimensions, then transfer a styled size to an unresolved axis.
+    inline fn preferred_size(self: *const LeafSizing, known_dimensions: OptionalSize, style_size: OptionalSize) OptionalSize {
+        var size = optionalOr(known_dimensions, style_size);
+        const ratio = self.aspect_ratio orelse return size;
+        if (size.height == null and style_size.width != null) {
+            size.height = self.height_from_width(self.clamp_width(size.width.?), ratio);
+        } else if (size.width == null and style_size.height != null) {
+            const height = self.clamp_height(size.height.?) - self.box_sizing_adjustment.height;
+            size.width = height * ratio + self.box_sizing_adjustment.width;
+        }
+        return size;
+    }
+
+    /// Resolve the final border-box size, including a ratio floor for measured height.
+    inline fn used_size(self: *const LeafSizing, preferred: OptionalSize, measured: F32Size) F32Size {
+        const width = self.clamp_width(preferred.width orelse measured.width);
+        var height = preferred.height orelse measured.height;
+        if (self.aspect_ratio) |ratio| {
+            if (preferred.height == null) height = math.f32_max(height, self.height_from_width(width, ratio));
+        }
+        return .{ .width = width, .height = self.clamp_height(height) };
+    }
+
+    inline fn clamp_width(self: *const LeafSizing, width: f32) f32 {
+        return math.f32_max(math.f32_maybe_clamp(width, self.min_size.width, self.max_size.width), self.padding_border.width);
+    }
+
+    inline fn clamp_height(self: *const LeafSizing, height: f32) f32 {
+        return math.f32_max(math.f32_maybe_clamp(height, self.min_size.height, self.max_size.height), self.padding_border.height);
+    }
+
+    /// Transfer width to height in the box-sizing basis.
+    inline fn height_from_width(self: *const LeafSizing, width: f32, ratio: f32) f32 {
+        return (width - self.box_sizing_adjustment.width) / ratio + self.box_sizing_adjustment.height;
+    }
+};
+
 inline fn computeLeafLayout(
     inputs: layout.LayoutInput,
     node_style: anytype,
@@ -100,26 +150,32 @@ inline fn computeLeafLayout(
     const box_sizing_adjustment = if (!pb_zero and node_style.get(.box_sizing) == .content_box) pb_sum else F32Size{ .width = 0, .height = 0 };
 
     // Resolve preferred/min/max sizes. In ContentSize mode size styles are ignored.
-    var node_size: OptionalSize = undefined;
+    var style_size: OptionalSize = .{ .width = null, .height = null };
     var node_min_size: OptionalSize = undefined;
     var node_max_size: OptionalSize = undefined;
     var aspect_ratio: ?f32 = null;
     switch (inputs.sizing_mode) {
         .content_size => {
-            node_size = known_dimensions;
             node_min_size = .{ .width = null, .height = null };
             node_max_size = .{ .width = null, .height = null };
         },
         .inherent_size => {
             aspect_ratio = node_style.get(.aspect_ratio);
-            const style_size = addSize(applyAspectRatio(resolveDimensionSize(node_style.get(.size), parent_size), aspect_ratio), box_sizing_adjustment);
+            style_size = addSize(resolveDimensionSize(node_style.get(.size), parent_size), box_sizing_adjustment);
             const style_min_size = addSize(applyAspectRatio(resolveAutoSize(node_style.get(.min_size), parent_size), aspect_ratio), box_sizing_adjustment);
             const style_max_size = addSize(resolveAutoSize(node_style.get(.max_size), parent_size), box_sizing_adjustment);
-            node_size = optionalOr(known_dimensions, style_size);
             node_min_size = style_min_size;
             node_max_size = style_max_size;
         },
     }
+    const sizing = LeafSizing{
+        .min_size = node_min_size,
+        .max_size = node_max_size,
+        .padding_border = pb_sum,
+        .box_sizing_adjustment = box_sizing_adjustment,
+        .aspect_ratio = aspect_ratio,
+    };
+    const node_size = sizing.preferred_size(known_dimensions, style_size);
 
     // Scrollbar gutters reserve transposed space: a vertical scrollbar needs
     // horizontal room, and vice versa.
@@ -145,14 +201,8 @@ inline fn computeLeafLayout(
 
     // Return early if both width and height are known.
     if (inputs.run_mode == .compute_size and has_styles_preventing_being_collapsed_through) {
-        if (node_size.width) |width| {
-            if (node_size.height) |height| {
-                const size = math.optional_size_maybe_max(
-                    math.optional_size_maybe_clamp(.{ .width = width, .height = height }, node_min_size, node_max_size),
-                    .{ .width = pb_sum.width, .height = pb_sum.height },
-                );
-                return layout.LayoutOutput.from_sizes(.{ .width = size.width.?, .height = size.height.? });
-            }
+        if (node_size.width != null and node_size.height != null) {
+            return layout.LayoutOutput.from_sizes(sizing.used_size(node_size, .{ .width = 0, .height = 0 }));
         }
     }
 
@@ -160,8 +210,8 @@ inline fn computeLeafLayout(
         if (measure_function) |function| {
             const content_inset_sum = F32Size{ .width = content_box_inset.horizontal_axis_sum(), .height = content_box_inset.vertical_axis_sum() };
             const available_space = geometry.Size(AvailableSpace){
-                .width = availableForAxis(known_dimensions.width, node_size.width, inputs.available_space.width, node_min_size.width, node_max_size.width, content_inset_sum.width),
-                .height = availableForAxis(known_dimensions.height, node_size.height, inputs.available_space.height, node_min_size.height, node_max_size.height, content_inset_sum.height),
+                .width = availableForAxis(node_size.width, inputs.available_space.width, node_min_size.width, node_max_size.width, content_inset_sum.width),
+                .height = availableForAxis(node_size.height, inputs.available_space.height, node_min_size.height, node_max_size.height, content_inset_sum.height),
             };
             const measure_known = if (inputs.run_mode == .compute_size) known_dimensions else OptionalSize{ .width = null, .height = null };
             break :blk function(context, measure_known, available_space);
@@ -169,16 +219,10 @@ inline fn computeLeafLayout(
         break :blk .{ .width = 0, .height = 0 };
     } else .{ .width = 0, .height = 0 };
 
-    var base_size: OptionalSize = optionalOr(known_dimensions, node_size);
-    if (base_size.width == null) base_size.width = measured_size.width + content_box_inset.horizontal_axis_sum();
-    if (base_size.height == null) base_size.height = measured_size.height + content_box_inset.vertical_axis_sum();
-    const clamped_size = math.optional_size_maybe_clamp(base_size, node_min_size, node_max_size);
-    const size = F32Size{
-        .width = clamped_size.width.?,
-        .height = math.f32_max(clamped_size.height.?, if (aspect_ratio) |ratio| clamped_size.width.? / ratio else 0),
-    };
-    const maxed = math.optional_size_maybe_max(.{ .width = size.width, .height = size.height }, .{ .width = pb_sum.width, .height = pb_sum.height });
-    const maxed_size = F32Size{ .width = maxed.width.?, .height = maxed.height.? };
+    const maxed_size = sizing.used_size(node_size, .{
+        .width = measured_size.width + content_box_inset.horizontal_axis_sum(),
+        .height = measured_size.height + content_box_inset.vertical_axis_sum(),
+    });
 
     const is_scroll_container = node_style.get(.overflow).x.is_scroll_container() or node_style.get(.overflow).y.is_scroll_container();
     const is_rtl = node_style.get(.direction) == .rtl;
@@ -209,11 +253,8 @@ inline fn computeLeafLayout(
 
 /// A definite `space` is the space available to the node's border box: the
 /// caller has already subtracted the node's margins from it.
-fn availableForAxis(known: ?f32, styled: ?f32, space: AvailableSpace, minimum: ?f32, maximum: ?f32, inset_sum: f32) AvailableSpace {
-    var result: AvailableSpace = if (known) |value| .{ .definite = value } else space;
-    if (known) |value| result = .{ .definite = value };
-    if (styled) |value| result = .{ .definite = value };
-    return mapDefinite(result, minimum, maximum, inset_sum);
+fn availableForAxis(preferred: ?f32, space: AvailableSpace, minimum: ?f32, maximum: ?f32, inset_sum: f32) AvailableSpace {
+    return mapDefinite(if (preferred) |value| .{ .definite = value } else space, minimum, maximum, inset_sum);
 }
 
 fn mapDefinite(space: AvailableSpace, minimum: ?f32, maximum: ?f32, inset_sum: f32) AvailableSpace {
@@ -243,10 +284,10 @@ inline fn resolveAutoSize(value: geometry.Size(style.dimension.LengthPercentageA
 
 inline fn resolveOrZero(value: geometry.Rect(style.dimension.LengthPercentageAuto), basis: ?f32) geometry.Rect(f32) {
     return .{
-        .left = value.left.resolve_to_option(basis) orelse 0,
-        .right = value.right.resolve_to_option(basis) orelse 0,
-        .top = value.top.resolve_to_option(basis) orelse 0,
-        .bottom = value.bottom.resolve_to_option(basis) orelse 0,
+        .left = value.left.resolve_to_option(basis orelse 0) orelse 0,
+        .right = value.right.resolve_to_option(basis orelse 0) orelse 0,
+        .top = value.top.resolve_to_option(basis orelse 0) orelse 0,
+        .bottom = value.bottom.resolve_to_option(basis orelse 0) orelse 0,
     };
 }
 

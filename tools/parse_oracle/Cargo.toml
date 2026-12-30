@@ -11,6 +11,6 @@ publish = false
 #   cargo run --quiet --release --manifest-path tools/parse_oracle/Cargo.toml < tools/parse_oracle/corpus.txt > tools/parse_oracle/expected.txt
 # and check zafi against it with `cd tools && zig build parse-parity`.
 [dependencies]
-taffy = { path = "../../.references/taffy", features = ["serde", "parse"] }
+taffy = { path = "../../.references/taffy", features = ["serde", "parse", "grid_lanes"] }
 serde_json = "1"
 serde = "1"

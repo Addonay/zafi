@@ -12,10 +12,17 @@ Two harnesses run the same scenarios with the same iteration counts, so
 | `block_nested_50` | 50-deep block chain with vertical margins |
 | `block_float_avoidance` | 128 independent block contexts with auto-height content crossing zero-height floats |
 | `mixed_flex_grid_block` | nested flex > grid > block tree |
+| `grid_lanes_uniform` | 1000 items into 6 flexible lanes |
+| `grid_lanes_dense` | the same with spans, fixed start lines and dense packing |
+| `grid_lanes_intrinsic` | the same items into intrinsically sized lanes |
 
 For these scenarios, both measure **build + layout per iteration** with a fresh
 tree, after a warm-up call. Two additional scenarios measure rebuilding or
 relayout on a retained tree.
+
+Scenarios named `zafi_only_*` cover features Taffy's own tree lacks (calc values
+resolved by the built-in tree, a caller-owned arena, `mark_all_dirty`). They are
+listed separately and never enter the mean.
 
 ## Running
 

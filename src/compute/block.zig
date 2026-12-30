@@ -920,6 +920,7 @@ fn generate_item_list(comptime Tree: type, tree_ref: *Tree,
 
         const is_in_same_bfc: bool = is_block and
             !is_table and
+            !child_style.is_replaced() and
             !position.is_out_of_flow() and
             is_not_floated and
             !is_scroll_container and
@@ -993,7 +994,7 @@ fn determine_content_based_container_width(comptime Tree: type, tree_ref: *Tree,
         const known_dimensions = math.optional_size_maybe_clamp(item.size, item.min_size, item.max_size);
 
         const margin_basis = available_space.width.into_option();
-        const item_x_margin_sum = (resolveLengthPercentageAuto(item.margin.left, margin_basis) orelse 0) + (resolveLengthPercentageAuto(item.margin.right, margin_basis) orelse 0);
+        const item_x_margin_sum = (resolveLengthPercentageAuto(item.margin.left, margin_basis orelse 0) orelse 0) + (resolveLengthPercentageAuto(item.margin.right, margin_basis orelse 0) orelse 0);
         const width = known_dimensions.width orelse blk: {
             const resolved_keyword = sizing_keyword.resolve_sizing_keyword(item.size_style.width, null, null);
             const item_available_width = if (resolved_keyword) |resolution| switch (resolution) {
@@ -1381,6 +1382,11 @@ fn perform_final_layout_on_in_flow_children(comptime Tree: type, tree_ref: *Tree
                 const styled_height = math.option_maybe_clamp(item.size.height, item.min_size.height, item.max_size.height);
                 const min_height = @max(styled_height orelse item.min_size.height orelse 0, item.padding_border_sum.height);
 
+                // An item that resolves its own width (a table or replaced box that isn't stretched)
+                // may be laid out wider than the width tested by `border_box_fits` (e.g. a table is
+                // never narrower than its min-content width), so its laid-out width is checked too.
+                const check_laid_out_width = (item.is_table or item.is_compressible_replaced) and justify_self.keyword != .stretch;
+
                 // Find the highest slot that fits the full border box beside the floats.
                 var slot_segment: ?usize = null;
                 const slot = search: while (true) {
@@ -1388,22 +1394,25 @@ fn perform_final_layout_on_in_flow_children(comptime Tree: type, tree_ref: *Tree
                     const segment_id = candidate.segment_id orelse break candidate;
                     var width = @max(@max(candidate.stretch_width, min_auto_width), 0.0);
                     while (border_box_fits(item, candidate, width)) {
-                        if (candidate.height == std.math.inf(f32)) break :search candidate;
+                        if (candidate.height == std.math.inf(f32) and !check_laid_out_width) break :search candidate;
 
                         // Probe with the final layout inputs since a narrower slot may
                         // make the child taller. Retry only when the width decreases.
-                        const height = blk: {
+                        const probe_size = blk: {
                             const mark = TreeApi.scratch_mark(tree_ref);
                             defer TreeApi.scratch_release(tree_ref, mark);
                             const probe_inputs = try inputs.for_width(Tree, tree_ref, item, width);
-                            break :blk (try TreeApi.compute_child_layout(tree_ref, item.node_id, probe_inputs)).size.height;
+                            break :blk (try TreeApi.compute_child_layout(tree_ref, item.node_id, probe_inputs)).size;
                         };
+                        const height = probe_size.height;
+                        if (check_laid_out_width and probe_size.width > candidate.border_width + FIT_TOLERANCE) break;
                         if (height <= candidate.height) break :search candidate;
 
                         candidate = block_ctx.find_bfc_slot_with_height(min_y, @max(height, min_height), x_margins, direction, item.clear, slot_segment);
                         const narrower_width = @max(@max(candidate.stretch_width, min_auto_width), 0.0);
                         if (narrower_width >= width) {
-                            if (border_box_fits(item, candidate, narrower_width)) break :search candidate;
+                            const laid_out_fits = !check_laid_out_width or probe_size.width <= candidate.border_width + FIT_TOLERANCE;
+                            if (laid_out_fits and border_box_fits(item, candidate, narrower_width)) break :search candidate;
                             break;
                         }
                         width = narrower_width;
@@ -1803,20 +1812,20 @@ fn isZeroAutoRect(value: geometry.Rect(style.dimension.LengthPercentageAuto)) bo
 inline fn resolveOrZeroRect(value: geometry.Rect(style.dimension.LengthPercentage), basis: ?f32) geometry.Rect(f32) {
     if (isZeroLengthRect(value)) return RECT_ZERO;
     return .{
-        .left = resolveLengthPercentage(value.left, basis) orelse 0,
-        .right = resolveLengthPercentage(value.right, basis) orelse 0,
-        .top = resolveLengthPercentage(value.top, basis) orelse 0,
-        .bottom = resolveLengthPercentage(value.bottom, basis) orelse 0,
+        .left = resolveLengthPercentage(value.left, basis orelse 0) orelse 0,
+        .right = resolveLengthPercentage(value.right, basis orelse 0) orelse 0,
+        .top = resolveLengthPercentage(value.top, basis orelse 0) orelse 0,
+        .bottom = resolveLengthPercentage(value.bottom, basis orelse 0) orelse 0,
     };
 }
 
 inline fn resolveAutoOrZeroRect(value: geometry.Rect(style.dimension.LengthPercentageAuto), basis: ?f32) geometry.Rect(f32) {
     if (isZeroAutoRect(value)) return RECT_ZERO;
     return .{
-        .left = resolveLengthPercentageAuto(value.left, basis) orelse 0,
-        .right = resolveLengthPercentageAuto(value.right, basis) orelse 0,
-        .top = resolveLengthPercentageAuto(value.top, basis) orelse 0,
-        .bottom = resolveLengthPercentageAuto(value.bottom, basis) orelse 0,
+        .left = resolveLengthPercentageAuto(value.left, basis orelse 0) orelse 0,
+        .right = resolveLengthPercentageAuto(value.right, basis orelse 0) orelse 0,
+        .top = resolveLengthPercentageAuto(value.top, basis orelse 0) orelse 0,
+        .bottom = resolveLengthPercentageAuto(value.bottom, basis orelse 0) orelse 0,
     };
 }
 
