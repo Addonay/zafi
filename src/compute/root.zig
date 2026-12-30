@@ -49,6 +49,20 @@ pub fn cached_layout_with_block_ctx(comptime Tree: type, tree_ref: *Tree,
     return cachedDispatch(Tree, tree_ref, node_id, input, block_ctx);
 }
 
+/// A NaN payload that layout arithmetic does not produce (see `storeFloatCoupled`).
+const unmatchable_size: f32 = @bitCast(@as(u32, 0x7fdead01));
+
+/// Record a result that depends on, or placed, floats of a shared context: no
+/// later run may reuse it, with or without a shared context. A final layout is
+/// still stored, under a key that no lookup produces, so that the node counts as
+/// laid out. Out of line to keep the float-free path small.
+noinline fn storeFloatCoupled(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, input: *const layout.LayoutInput, output: layout.LayoutOutput) ComputeError!void {
+    if (input.run_mode != .perform_layout) return;
+    var unmatchable = input.*;
+    unmatchable.parent_size = .{ .width = unmatchable_size, .height = unmatchable_size };
+    try LayoutTree(Tree).cache_store(tree_ref, node_id, &unmatchable, output);
+}
+
 fn cachedDispatch(comptime Tree: type, tree_ref: *Tree,
     node_id: NodeId,
     input: layout.LayoutInput,
@@ -56,7 +70,7 @@ fn cachedDispatch(comptime Tree: type, tree_ref: *Tree,
     const Api = LayoutTree(Tree);
     // A block child sharing its parent's float context reads and places floats
     // the cache key does not capture: serve it from the cache only when neither
-    // the cached result nor the current context involve floats. (Taffy serves
+    // any cached result nor the current context involve floats. (Taffy serves
     // such results unconditionally, so a parent's height can lose a float that
     // a cached child placed.)
     const floats_before = if (block_ctx) |ctx| ctx.has_floats() else false;
@@ -77,7 +91,11 @@ fn cachedDispatch(comptime Tree: type, tree_ref: *Tree,
     if (block_ctx) |ctx| {
         const after = ctx.float_mark();
         const placed_floats = after.left != float_mark.left or after.right != float_mark.right;
-        Api.set_cache_float_coupled(tree_ref, node_id, floats_before or placed_floats);
+        if (floats_before or placed_floats) {
+            Api.set_cache_float_coupled(tree_ref, node_id, true);
+            try storeFloatCoupled(Tree, tree_ref, node_id, &input, output);
+            return output;
+        }
     }
     try Api.cache_store(tree_ref, node_id, &input, output);
     return output;

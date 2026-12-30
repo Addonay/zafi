@@ -191,9 +191,6 @@ pub const NodeData = struct {
     /// Rarely used per-node data, allocated on first use (see `NodeExtra`).
     extra: ?*NodeExtra = null,
     alive: bool = true,
-    /// The cached layout depends on an inherited float context (see
-    /// `LayoutTree.cache_float_coupled`).
-    cache_float_coupled: bool = false,
     /// Per-node measure context (Taffy's `NodeContext`). `has_context` mirrors
     /// Taffy's flag so a null context can still be a stored context.
     has_context: bool = false,
@@ -366,7 +363,6 @@ pub const NodeStore = struct {
         node_data.children = .empty;
         node_data.parent = null;
         node_data.cache = .{};
-        node_data.cache_float_coupled = false;
         node_data.alive = true;
         node_data.has_context = false;
         node_data.context = null;
@@ -912,11 +908,11 @@ pub const Tree = struct {
 
     pub inline fn cache_float_coupled(self: *Tree, id: NodeId) bool {
         const node_data = self.get_node(id) orelse return true;
-        return node_data.cache_float_coupled;
+        return node_data.cache.float_coupled;
     }
 
     pub inline fn set_cache_float_coupled(self: *Tree, id: NodeId, value: bool) void {
-        if (self.get_node_mut(id)) |node_data| node_data.cache_float_coupled = value;
+        if (self.get_node_mut(id)) |node_data| node_data.cache.float_coupled = value;
     }
 
     /// Fails with `OutOfMemory` (failing the layout) when the final layout's

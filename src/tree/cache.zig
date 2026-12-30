@@ -203,10 +203,16 @@ pub const Cache = struct {
     /// Taffy's `is_empty` flag: lets `clear` report `already_empty` without
     /// scanning, which is what makes dirty propagation stop early.
     empty: bool = true,
+    /// Whether a non-empty cache may hold results that involve floats, which a
+    /// layout sharing its parent's float context must not reuse (see
+    /// `LayoutTree.cache_float_coupled`). Stays set until the cache is cleared:
+    /// the entries come from several runs, and any of them may be the one hit.
+    float_coupled: bool = false,
     /// The mode all entries were computed with (see `CacheMode`).
     mode: CacheMode = .initial,
 
     pub fn clear(self: *Cache) ClearState {
+        self.float_coupled = false;
         if (self.empty) return .already_empty;
         self.clearUnchecked();
         return .cleared;
@@ -290,7 +296,10 @@ pub const Cache = struct {
         const mode = CacheMode.from(input);
         if (!self.mode.eql(mode)) {
             if (std.debug.runtime_safety and !self.empty) mode_change_evictions += 1;
+            // The run being stored may itself have set the flag.
+            const float_coupled = self.float_coupled;
             _ = self.clear();
+            self.float_coupled = float_coupled;
             self.mode = mode;
         }
         const full = cache_key(input);

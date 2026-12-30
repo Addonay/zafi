@@ -499,3 +499,27 @@ test "grid baseline shims count length margins when the container width is indef
     try testing.expectEqual(@as(f32, 15), (try tree.layout_of(b)).location.y);
     try testing.expectEqual(@as(f32, 35), (try tree.layout_of(root)).size.height);
 }
+
+// Not from Taffy (which shares the bug): the relayout reused a cached block that had placed a float,
+// so the float was missing from the flow root's context and its sibling moved up under it.
+test "relayout keeps floats placed by a cached block child" {
+    var tree = Tree.init(testing.allocator);
+    defer tree.deinit();
+    const zero = zafi.LengthPercentage.length(0);
+    const float = try tree.new_leaf(.{ .display = .block, .float = .left, .padding = .{ .left = .length(14), .right = zero, .top = .length(12), .bottom = zero } });
+    const block = try tree.new_with_children(.{ .display = .block, .aspect_ratio = 2 }, &.{float});
+    const avoids_float = try tree.new_leaf(.{ .padding = .{ .left = .length(5), .right = zero, .top = zero, .bottom = zero } });
+    const flow_root = try tree.new_with_children(.{ .display = .flow_root }, &.{ block, avoids_float });
+    const other = try tree.new_leaf(.{ .size = .{ .width = .length(3), .height = .auto } });
+    const root = try tree.new_with_children(.{}, &.{ other, flow_root });
+    try tree.compute_layout(root, .{ .width = .max_content, .height = .min_content });
+
+    try tree.set_style(other, .{});
+    const space: geometry.Size(zafi.AvailableSpace) = .{ .width = .{ .definite = 500 }, .height = .max_content };
+    try tree.compute_layout(root, space);
+    const incremental = (try tree.layout_of(avoids_float)).location;
+    tree.mark_all_dirty();
+    try tree.compute_layout(root, space);
+    try testing.expectEqual((try tree.layout_of(avoids_float)).location, incremental);
+    try expectPoint(0, 12, incremental);
+}
