@@ -81,7 +81,7 @@ pub inline fn resolve_or_zero_auto(value: dimension.LengthPercentageAuto, contex
     return maybe_resolve_auto(value, context orelse 0) orelse 0;
 }
 pub inline fn resolve_or_zero_dimension(value: dimension.Dimension, context: ?f32) f32 {
-    return maybe_resolve_dimension(value, context) orelse 0;
+    return maybe_resolve_dimension(value, context orelse 0) orelse 0;
 }
 
 pub inline fn resolve_rect_or_zero(value: anytype, context: ?f32, comptime T: type) @import("../geometry.zig").Rect(T) {

@@ -50,6 +50,8 @@ fn run(ty: []const u8, input: []const u8, alloc: std.mem.Allocator, gpa: std.mem
     if (eq(u8, ty, "Dimension")) return S.simple(zafi.Dimension, input, gpa);
     if (eq(u8, ty, "AvailableSpace")) return S.simple(zafi.AvailableSpace, input, gpa);
     if (eq(u8, ty, "GridAutoFlow")) return S.simple(zafi.GridAutoFlow, input, gpa);
+    if (eq(u8, ty, "GridLanesDirection")) return S.simple(grid.GridLanesDirection, input, gpa);
+    if (eq(u8, ty, "FitTolerance")) return S.simple(grid.FitTolerance, input, gpa);
     if (eq(u8, ty, "GridPlacement")) return S.simple(zafi.GridPlacement, input, gpa);
     if (eq(u8, ty, "MinTrackSizingFunction")) return S.simple(zafi.MinTrackSizingFunction, input, gpa);
     if (eq(u8, ty, "MaxTrackSizingFunction")) return S.simple(zafi.MaxTrackSizingFunction, input, gpa);

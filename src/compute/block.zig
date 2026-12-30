@@ -994,7 +994,7 @@ fn determine_content_based_container_width(comptime Tree: type, tree_ref: *Tree,
         const known_dimensions = math.optional_size_maybe_clamp(item.size, item.min_size, item.max_size);
 
         const margin_basis = available_space.width.into_option();
-        const item_x_margin_sum = (resolveLengthPercentageAuto(item.margin.left, margin_basis) orelse 0) + (resolveLengthPercentageAuto(item.margin.right, margin_basis) orelse 0);
+        const item_x_margin_sum = (resolveLengthPercentageAuto(item.margin.left, margin_basis orelse 0) orelse 0) + (resolveLengthPercentageAuto(item.margin.right, margin_basis orelse 0) orelse 0);
         const width = known_dimensions.width orelse blk: {
             const resolved_keyword = sizing_keyword.resolve_sizing_keyword(item.size_style.width, null, null);
             const item_available_width = if (resolved_keyword) |resolution| switch (resolution) {
@@ -1812,20 +1812,20 @@ fn isZeroAutoRect(value: geometry.Rect(style.dimension.LengthPercentageAuto)) bo
 inline fn resolveOrZeroRect(value: geometry.Rect(style.dimension.LengthPercentage), basis: ?f32) geometry.Rect(f32) {
     if (isZeroLengthRect(value)) return RECT_ZERO;
     return .{
-        .left = resolveLengthPercentage(value.left, basis) orelse 0,
-        .right = resolveLengthPercentage(value.right, basis) orelse 0,
-        .top = resolveLengthPercentage(value.top, basis) orelse 0,
-        .bottom = resolveLengthPercentage(value.bottom, basis) orelse 0,
+        .left = resolveLengthPercentage(value.left, basis orelse 0) orelse 0,
+        .right = resolveLengthPercentage(value.right, basis orelse 0) orelse 0,
+        .top = resolveLengthPercentage(value.top, basis orelse 0) orelse 0,
+        .bottom = resolveLengthPercentage(value.bottom, basis orelse 0) orelse 0,
     };
 }
 
 inline fn resolveAutoOrZeroRect(value: geometry.Rect(style.dimension.LengthPercentageAuto), basis: ?f32) geometry.Rect(f32) {
     if (isZeroAutoRect(value)) return RECT_ZERO;
     return .{
-        .left = resolveLengthPercentageAuto(value.left, basis) orelse 0,
-        .right = resolveLengthPercentageAuto(value.right, basis) orelse 0,
-        .top = resolveLengthPercentageAuto(value.top, basis) orelse 0,
-        .bottom = resolveLengthPercentageAuto(value.bottom, basis) orelse 0,
+        .left = resolveLengthPercentageAuto(value.left, basis orelse 0) orelse 0,
+        .right = resolveLengthPercentageAuto(value.right, basis orelse 0) orelse 0,
+        .top = resolveLengthPercentageAuto(value.top, basis orelse 0) orelse 0,
+        .bottom = resolveLengthPercentageAuto(value.bottom, basis orelse 0) orelse 0,
     };
 }
 

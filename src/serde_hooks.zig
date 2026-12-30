@@ -48,6 +48,7 @@ pub fn serialize(value: anytype, serializer: anytype) !void {
     if (comptime T == dimension.LengthPercentage) return serializeCompactLength(value.value, serializer);
     if (comptime T == dimension.LengthPercentageAuto) return serializeCompactLength(value.value, serializer);
     if (comptime T == dimension.Dimension) return serializeCompactLength(value.value, serializer);
+    if (comptime T == grid.FitTolerance) return serializeCompactLength(value.value, serializer);
     if (comptime T == grid.MinTrackSizingFunction) return serializeCompactLength(value.value, serializer);
     if (comptime T == grid.MaxTrackSizingFunction) return serializeCompactLength(value.value, serializer);
     if (comptime T == style.Contain) return serializer.serializeInt(@as(u8, @bitCast(value)));
@@ -58,7 +59,7 @@ pub fn serialize(value: anytype, serializer: anytype) !void {
 
 pub fn deserialize(comptime T: type, allocator: std.mem.Allocator, deserializer: anytype) @TypeOf(deserializer.*).Error!T {
     if (comptime T == compact_length.CompactLength) return deserializeCompactLength(deserializer);
-    if (comptime T == dimension.LengthPercentage) {
+    if (comptime T == dimension.LengthPercentage or T == grid.FitTolerance) {
         const inner = try deserializeCompactLength(deserializer);
         if (!isLengthPercentageTag(inner.tag())) return deserializer.raiseError(error.InvalidTag);
         return .{ .value = inner };

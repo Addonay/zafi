@@ -108,6 +108,7 @@ test {
     _ = @import("util/root.zig");
     _ = @import("test.zig");
     _ = @import("scroll_tests.zig");
+    _ = @import("upstream_tests.zig");
     _ = @import("fuzz_test.zig");
     // Taffy-compatible serde tests are compiled only when the optional
     // dependency is enabled (`zig build test -Dserde=true`).

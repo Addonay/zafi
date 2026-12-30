@@ -563,7 +563,7 @@ fn resolve_item_baselines(comptime Tree: type, tree_ref: *Tree, axis: AbstractAx
         // Items are aligned by the distance from the top of their margin box to their baseline
         const margin_box_baseline = struct {
             fn call(baseline_item: GridItem, width_basis: ?f32) f32 {
-                const top_margin = if (width_basis) |basis| (baseline_item.margin.top.resolve(basis) orelse 0) else 0;
+                const top_margin = baseline_item.margin.top.resolve(width_basis orelse 0) orelse 0;
                 return (baseline_item.baseline orelse 0) + top_margin;
             }
         }.call;

@@ -37,6 +37,8 @@ fn main() {
             "Dimension" => emit::<Dimension>(input),
             "AvailableSpace" => emit::<AvailableSpace>(input),
             "GridAutoFlow" => emit::<GridAutoFlow>(input),
+            "GridLanesDirection" => emit::<GridLanesDirection>(input),
+            "FitTolerance" => emit::<FitTolerance>(input),
             "GridPlacement" => emit::<GridPlacement<String>>(input),
             "MinTrackSizingFunction" => emit::<MinTrackSizingFunction>(input),
             "MaxTrackSizingFunction" => emit::<MaxTrackSizingFunction>(input),

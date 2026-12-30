@@ -3474,38 +3474,38 @@ fn Resolvers(comptime with_calc: bool) type {
         /// `Rect<LengthPercentage>` resolved against a scalar basis (all four edges use it).
         pub inline fn resolve_length_rect(value: Rect(LengthPercentage), basis: ?f32) Rect(f32) {
             return .{
-                .left = Self.resolve_length_value(value.left, basis) orelse 0,
-                .right = Self.resolve_length_value(value.right, basis) orelse 0,
-                .top = Self.resolve_length_value(value.top, basis) orelse 0,
-                .bottom = Self.resolve_length_value(value.bottom, basis) orelse 0,
+                .left = Self.resolve_length_value(value.left, basis orelse 0) orelse 0,
+                .right = Self.resolve_length_value(value.right, basis orelse 0) orelse 0,
+                .top = Self.resolve_length_value(value.top, basis orelse 0) orelse 0,
+                .bottom = Self.resolve_length_value(value.bottom, basis orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentage>` resolved against a `Size` context (horizontal edges use width,
         /// vertical edges use height).
         pub inline fn resolve_length_rect_size(value: Rect(LengthPercentage), size: Size(?f32)) Rect(f32) {
             return .{
-                .left = Self.resolve_length_value(value.left, size.width) orelse 0,
-                .right = Self.resolve_length_value(value.right, size.width) orelse 0,
-                .top = Self.resolve_length_value(value.top, size.height) orelse 0,
-                .bottom = Self.resolve_length_value(value.bottom, size.height) orelse 0,
+                .left = Self.resolve_length_value(value.left, size.width orelse 0) orelse 0,
+                .right = Self.resolve_length_value(value.right, size.width orelse 0) orelse 0,
+                .top = Self.resolve_length_value(value.top, size.height orelse 0) orelse 0,
+                .bottom = Self.resolve_length_value(value.bottom, size.height orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentageAuto>::resolve_or_zero` against a scalar basis.
         pub inline fn resolve_auto_rect(value: Rect(LengthPercentageAuto), basis: ?f32) Rect(f32) {
             return .{
-                .left = Self.resolve_auto_value(value.left, basis) orelse 0,
-                .right = Self.resolve_auto_value(value.right, basis) orelse 0,
-                .top = Self.resolve_auto_value(value.top, basis) orelse 0,
-                .bottom = Self.resolve_auto_value(value.bottom, basis) orelse 0,
+                .left = Self.resolve_auto_value(value.left, basis orelse 0) orelse 0,
+                .right = Self.resolve_auto_value(value.right, basis orelse 0) orelse 0,
+                .top = Self.resolve_auto_value(value.top, basis orelse 0) orelse 0,
+                .bottom = Self.resolve_auto_value(value.bottom, basis orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentageAuto>::resolve_or_zero` against a `Size` context.
         pub inline fn resolve_auto_size_size(value: Rect(LengthPercentageAuto), size: Size(?f32)) Rect(f32) {
             return .{
-                .left = Self.resolve_auto_value(value.left, size.width) orelse 0,
-                .right = Self.resolve_auto_value(value.right, size.width) orelse 0,
-                .top = Self.resolve_auto_value(value.top, size.height) orelse 0,
-                .bottom = Self.resolve_auto_value(value.bottom, size.height) orelse 0,
+                .left = Self.resolve_auto_value(value.left, size.width orelse 0) orelse 0,
+                .right = Self.resolve_auto_value(value.right, size.width orelse 0) orelse 0,
+                .top = Self.resolve_auto_value(value.top, size.height orelse 0) orelse 0,
+                .bottom = Self.resolve_auto_value(value.bottom, size.height orelse 0) orelse 0,
             };
         }
         /// `Rect<LengthPercentageAuto>::maybe_resolve` against a scalar basis, keeping `auto` as `None`.
