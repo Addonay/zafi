@@ -171,10 +171,11 @@ pub fn LayoutTree(comptime Self: type) type {
         /// caching wrapper reclaim a finished child layout's temporaries early.
         pub const ScratchMark = if (@hasDecl(Self, "scratch_mark")) @typeInfo(@TypeOf(Self.scratch_mark)).@"fn".return_type.? else void;
 
-        /// Optional: whether `node_id`'s cached layout was computed while
-        /// sharing a float context with floats in it (or placed floats into
-        /// one). Such a result must not be served to a later shared-context
-        /// layout, because a hit cannot replay or see those floats. Hosts
+        /// Optional: whether any of `node_id`'s cached results involves floats.
+        /// Such a result must not be served to a layout that shares its parent's
+        /// float context, because a hit cannot replay or see those floats. The
+        /// algorithms only ever set the flag to true; the host resets it when it
+        /// clears the node's cache (never resetting is correct, but slower). Hosts
         /// without the hook are treated as always coupled, i.e. same-BFC block
         /// children are then never served from the cache (correct, slower).
         pub const cache_float_coupled = if (@hasDecl(Self, "cache_float_coupled")) cacheFloatCoupledImpl else cacheFloatCoupledDefault;

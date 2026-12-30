@@ -481,6 +481,9 @@ pub fn compute_block_layout(comptime Tree: type, tree_ref: *Tree,
         defer root_bfc.deinit();
         var root_ctx = root_bfc.root_block_context();
         output = try compute_inner(Tree, tree_ref, node_id, forwarded_inputs, &root_ctx);
+        // This run had a float context of its own, but the box would share its
+        // parent's in block layout, where these floats must be placed again.
+        if (!establishes_new_bfc and root_ctx.has_floats()) LayoutTree(Tree).set_cache_float_coupled(tree_ref, node_id, true);
     }
 
     // Layout containment suppresses the box's baseline for baseline-alignment purposes

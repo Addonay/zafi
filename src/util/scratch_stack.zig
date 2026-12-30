@@ -118,6 +118,9 @@ pub const ScratchStack = struct {
     inline fn isTop(self: *const ScratchStack, memory: []u8) bool {
         if (self.chunk >= self.chunks.items.len) return false;
         const c = self.chunks.items[self.chunk];
+        // The end of an allocation in the previous chunk equals the start of this
+        // one when the backing allocator returned adjacent chunks.
+        if (@intFromPtr(memory.ptr) < @intFromPtr(c.ptr)) return false;
         return @intFromPtr(memory.ptr) + memory.len == @intFromPtr(c.ptr) + self.offset;
     }
 
@@ -168,6 +171,22 @@ test "scratch stack bumps, pops LIFO frees and releases to marks" {
     try testing.expectEqual(@as(u32, 7), x[0]);
     stack.reset();
     try testing.expectEqual(@as(usize, 0), stack.mark().offset);
+}
+
+test "scratch stack does not mistake the end of an adjacent chunk for the top" {
+    const chunk = ScratchStack.min_chunk_size;
+    var buffer: [2 * chunk]u8 align(16) = undefined;
+    var chunks = [_][]u8{ buffer[0..chunk], buffer[chunk..] };
+    var stack = ScratchStack{ .backing = std.testing.failing_allocator, .chunks = .initBuffer(&chunks) };
+    stack.chunks.items.len = 2;
+    const a = stack.allocator();
+    const first = try a.alloc(u8, chunk);
+    const second = try a.alloc(u8, 8);
+    a.free(second);
+    try std.testing.expectEqual(ScratchStack.Mark{ .chunk = 1, .offset = 0 }, stack.mark());
+    a.free(first); // ends exactly where the current, empty chunk starts
+    try std.testing.expect(!a.resize(first, chunk + 1));
+    try std.testing.expectEqual(ScratchStack.Mark{ .chunk = 1, .offset = 0 }, stack.mark());
 }
 
 test "scratch stack reports huge requests as out of memory instead of overflowing" {
