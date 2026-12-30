@@ -27,6 +27,8 @@ pub const Display = enum {
 
     flex,
     grid,
+    /// CSS Grid Level 3 Grid Lanes (masonry) layout.
+    grid_lanes,
     block,
     flow_root,
     none,
@@ -37,6 +39,7 @@ pub const Display = enum {
             .{ "none", .none },
             .{ "flex", .flex },
             .{ "grid", .grid },
+            .{ "grid-lanes", .grid_lanes },
             .{ "block", .block },
             .{ "flow-root", .flow_root },
         }) catch error.InvalidDisplay;
@@ -415,6 +418,12 @@ pub const GridContainerStyle = struct {
     pub fn grid_auto_flow(self: GridContainerStyle) grid.GridAutoFlow {
         return self.value.grid_auto_flow;
     }
+    pub fn grid_lanes_direction(self: GridContainerStyle) grid.GridLanesDirection {
+        return self.value.grid_lanes_direction;
+    }
+    pub fn fit_tolerance(self: GridContainerStyle) grid.FitTolerance {
+        return self.value.fit_tolerance;
+    }
     pub fn gap(self: GridContainerStyle) geometry.Size(dimension.LengthPercentage) {
         return self.value.gap;
     }
@@ -546,6 +555,11 @@ pub const Style = struct {
     grid_auto_rows: []const grid.TrackSizingFunction = &.{},
     grid_auto_columns: []const grid.TrackSizingFunction = &.{},
     grid_auto_flow: grid.GridAutoFlow = .row,
+    /// Which axis of a grid lanes container has tracks (the other axis is the stacking axis).
+    grid_lanes_direction: grid.GridLanesDirection = .normal,
+    /// The tie threshold for grid lanes auto-placement. `infinite` is `FitTolerance.infinite`;
+    /// `normal` (`1em`) must be resolved by the style source, as zafi has no font size.
+    fit_tolerance: grid.FitTolerance = .zero,
     grid_template_areas: ?grid.GridTemplateAreas = null,
     grid_template_column_names: []const grid.GridTemplateLineNames = &.{},
     grid_template_row_names: []const grid.GridTemplateLineNames = &.{},

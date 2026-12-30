@@ -36,9 +36,14 @@ pub const implicit_grid = @import("implicit_grid.zig");
 pub const placement = @import("placement.zig");
 pub const track_sizing = @import("track_sizing.zig");
 pub const alignment = @import("alignment.zig");
+pub const lanes = @import("lanes.zig");
 
 pub const types = @import("types/root.zig");
 pub const util = @import("util/root.zig");
+
+pub const compute_grid_lanes_layout = lanes.compute_grid_lanes_layout;
+pub const DetailedGridLanesInfo = lanes.DetailedGridLanesInfo;
+pub const DetailedGridLanesItemInfo = lanes.DetailedGridLanesItemInfo;
 
 pub const GridTrack = grid_track.GridTrack;
 pub const GridItem = grid_item.GridItem;
@@ -327,14 +332,31 @@ fn row_has_items(context: ?*const anyopaque, index: usize) bool {
     return matrix.row_is_occupied(index);
 }
 
-/// Grid layout algorithm entry point.
-pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, inputs: layout.LayoutInput) !layout.LayoutOutput {
-    const TreeApi = LayoutTree(Tree);
-    const previous_calc = calc_scope.bind(Tree, tree_ref);
-    defer calc_scope.restore(previous_calc);
-    const node_style = TreeApi.get_style(tree_ref, node_id);
+/// The parts of a grid container's layout that depend only on its own style and
+/// the layout inputs, shared by grid and grid lanes.
+pub const ContainerConstants = struct {
+    padding: geometry.Rect(f32),
+    border: geometry.Rect(f32),
+    padding_border_size: geometry.F32Size,
+    min_size: geometry.Size(?f32),
+    max_size: geometry.Size(?f32),
+    preferred_size: geometry.Size(?f32),
+    scrollbar_gutter: geometry.F32Point,
+    is_scroll_container: bool,
+    content_box_inset: geometry.Rect(f32),
+    align_content: style.alignment.AlignContent,
+    justify_content: style.alignment.AlignContent,
+    align_items: style.alignment.AlignItems,
+    justify_items: style.alignment.AlignItems,
+    available_grid_space: geometry.Size(AvailableSpace),
+    outer_node_size: geometry.Size(?f32),
+    inner_min_size: geometry.Size(?f32),
+    inner_max_size: geometry.Size(?f32),
+    inner_node_size: geometry.Size(?f32),
+};
+
+pub inline fn compute_container_constants(node_style: anytype, inputs: layout.LayoutInput) ContainerConstants {
     const direction = node_style.get(.direction);
-    const contain = node_style.get(.contain);
 
     // 1. Compute "available grid space"
     // https://www.w3.org/TR/css-grid-1/#available-grid-space
@@ -410,10 +432,61 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
     // min/max sizes (which are border-box sizes) need converting to content-box sizes.
     const inner_min_size = maybe_sub_size(min_size, content_box_inset.sum_axes());
     const inner_max_size = maybe_sub_size(max_size, content_box_inset.sum_axes());
-    var inner_node_size = geometry.Size(?f32){
+    const inner_node_size = geometry.Size(?f32){
         .width = if (outer_node_size.width) |width| width - content_box_inset.left - content_box_inset.right else null,
         .height = if (outer_node_size.height) |height| height - content_box_inset.top - content_box_inset.bottom else null,
     };
+
+    return .{
+        .padding = padding,
+        .border = border,
+        .padding_border_size = padding_border_size,
+        .min_size = min_size,
+        .max_size = max_size,
+        .preferred_size = preferred_size,
+        .scrollbar_gutter = scrollbar_gutter,
+        .is_scroll_container = is_scroll_container,
+        .content_box_inset = content_box_inset,
+        .align_content = align_content,
+        .justify_content = justify_content,
+        .align_items = align_items,
+        .justify_items = justify_items,
+        .available_grid_space = available_grid_space,
+        .outer_node_size = outer_node_size,
+        .inner_min_size = inner_min_size,
+        .inner_max_size = inner_max_size,
+        .inner_node_size = inner_node_size,
+    };
+}
+
+/// Grid layout algorithm entry point.
+pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, inputs: layout.LayoutInput) !layout.LayoutOutput {
+    const TreeApi = LayoutTree(Tree);
+    const previous_calc = calc_scope.bind(Tree, tree_ref);
+    defer calc_scope.restore(previous_calc);
+    const node_style = TreeApi.get_style(tree_ref, node_id);
+    const direction = node_style.get(.direction);
+    const contain = node_style.get(.contain);
+
+    const constants = compute_container_constants(node_style, inputs);
+    const padding = constants.padding;
+    const border = constants.border;
+    const padding_border_size = constants.padding_border_size;
+    const min_size = constants.min_size;
+    const max_size = constants.max_size;
+    const preferred_size = constants.preferred_size;
+    const scrollbar_gutter = constants.scrollbar_gutter;
+    const is_scroll_container = constants.is_scroll_container;
+    const content_box_inset = constants.content_box_inset;
+    const align_content = constants.align_content;
+    const justify_content = constants.justify_content;
+    const align_items = constants.align_items;
+    const justify_items = constants.justify_items;
+    const available_grid_space = constants.available_grid_space;
+    const outer_node_size = constants.outer_node_size;
+    const inner_min_size = constants.inner_min_size;
+    const inner_max_size = constants.inner_max_size;
+    var inner_node_size = constants.inner_node_size;
 
     // Short-circuit layout if the container's size is fully determined and the run
     // mode is ComputeSize (and thus the container's size is all that we're interested in)
@@ -471,8 +544,8 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
         .vertical = if ((or_size(outer_node_size, max_size)).height != null) .max_repetitions_that_do_not_overflow else .min_repetitions_that_do_overflow,
     };
 
-    const explicit_cols = explicit_grid.compute_explicit_grid_size_in_axis(node_style, auto_fit_container_size.width, auto_fit_strategy.horizontal, .horizontal);
-    const explicit_rows = explicit_grid.compute_explicit_grid_size_in_axis(node_style, auto_fit_container_size.height, auto_fit_strategy.vertical, .vertical);
+    const explicit_cols = explicit_grid.compute_explicit_grid_size_in_axis(node_style, auto_fit_container_size.width, auto_fit_strategy.horizontal, .horizontal, null);
+    const explicit_rows = explicit_grid.compute_explicit_grid_size_in_axis(node_style, auto_fit_container_size.height, auto_fit_strategy.vertical, .vertical, null);
 
     var name_resolver = try NamedLineResolver.init(LayoutTree(Tree).general_allocator(tree_ref), node_style, explicit_cols.auto_repetitions, explicit_rows.auto_repetitions);
     defer name_resolver.deinit();
@@ -951,7 +1024,9 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
             item.node,
             item.source_order,
             grid_area,
+            geometry.F32Size{ .width = grid_area.right - grid_area.left, .height = grid_area.bottom - grid_area.top },
             container_alignment_styles,
+            .{ .horizontal = false, .vertical = false },
             item.baseline_shim,
             direction,
             padding_box_inset,
@@ -1207,7 +1282,7 @@ fn resolve_static_position_grid_area(
 }
 
 /// Compute the static position for a single axis of an out-of-flow grid child.
-fn static_position_for_axis(
+pub fn static_position_for_axis(
     self_alignment: style.alignment.AlignSelf,
     area: geometry.Line(f32),
     axis_is_rtl: bool) layout.AxisStaticPosition {
@@ -1311,38 +1386,39 @@ fn maybe_add_size(value: geometry.Size(?f32), add: geometry.F32Size) geometry.Si
     };
 }
 
-fn maybe_sub_size(value: geometry.Size(?f32), sub: geometry.F32Size) geometry.Size(?f32) {
+pub fn maybe_sub_size(value: geometry.Size(?f32), sub: geometry.F32Size) geometry.Size(?f32) {
     return .{
         .width = if (value.width) |v| v - sub.width else null,
         .height = if (value.height) |v| v - sub.height else null,
     };
 }
 
-fn maybe_max_size(value: geometry.Size(?f32), floor: geometry.F32Size) geometry.Size(?f32) {
+pub fn maybe_max_size(value: geometry.Size(?f32), floor: geometry.F32Size) geometry.Size(?f32) {
     return .{
         .width = if (value.width) |v| @max(v, floor.width) else null,
         .height = if (value.height) |v| @max(v, floor.height) else null,
     };
 }
 
-fn maybe_clamp_size(value: geometry.Size(?f32), minimum: geometry.Size(?f32), maximum: geometry.Size(?f32)) geometry.Size(?f32) {
+pub fn maybe_clamp_size(value: geometry.Size(?f32), minimum: geometry.Size(?f32), maximum: geometry.Size(?f32)) geometry.Size(?f32) {
     return .{
         .width = math.option_maybe_clamp(value.width, minimum.width, maximum.width),
         .height = math.option_maybe_clamp(value.height, minimum.height, maximum.height),
     };
 }
 
-fn or_size(value: geometry.Size(?f32), alternative: geometry.Size(?f32)) geometry.Size(?f32) {
+pub fn or_size(value: geometry.Size(?f32), alternative: geometry.Size(?f32)) geometry.Size(?f32) {
     return .{ .width = value.width orelse alternative.width, .height = value.height orelse alternative.height };
 }
 
-fn maybe_clamp_and_max(value: f32, minimum: ?f32, maximum: ?f32, floor: f32) f32 {
+pub fn maybe_clamp_and_max(value: f32, minimum: ?f32, maximum: ?f32, floor: f32) f32 {
     return @max(math.f32_maybe_clamp(value, minimum, maximum), floor);
 }
 
 test {
     _ = @import("alignment.zig");
     _ = @import("explicit_grid.zig");
+    _ = @import("lanes.zig");
     _ = @import("implicit_grid.zig");
     _ = @import("placement.zig");
     _ = @import("track_sizing.zig");
@@ -1546,7 +1622,7 @@ fn gridTrackOverflowRect(columns: []const GridTrack, rows: []const GridTrack, pa
 /// A grid container's scrollable overflow: in RTL the overflow reaches the
 /// right-edge scroll origin, and a scroll container includes its own end
 /// padding (Taffy c256056).
-fn gridFinalizeOverflow(item_overflow_rect: geometry.Rect(f32), container_border_box: geometry.F32Size, border: geometry.Rect(f32), scrollbar_gutter: geometry.Point(f32), padding: geometry.Rect(f32), direction: style.Direction, is_scroll_container: bool) layout.ScrollableOverflow {
+pub fn gridFinalizeOverflow(item_overflow_rect: geometry.Rect(f32), container_border_box: geometry.F32Size, border: geometry.Rect(f32), scrollbar_gutter: geometry.Point(f32), padding: geometry.Rect(f32), direction: style.Direction, is_scroll_container: bool) layout.ScrollableOverflow {
     const client_width = @max(container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x, 0);
     const rtl = direction.is_rtl();
     const overflow_rect = if (is_scroll_container)

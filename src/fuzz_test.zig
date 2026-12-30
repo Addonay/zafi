@@ -38,6 +38,10 @@ fn rlp(r: std.Random) zafi.LengthPercentage {
     return if (r.boolean()) .length(r.float(f32) * 20) else .percent(r.float(f32) * 0.5);
 }
 pub var no_floats = false;
+const lanes_repeats = [_][2]zafi.GridTemplateComponent{
+    .{ .{ .single = .from_length(20) }, .{ .repeat = .{ .count = .auto_fill, .tracks = &.{ .auto, .from_length(30) } } } },
+    .{ .{ .repeat = .{ .count = .auto_fit, .tracks = &.{ .max_content, .min_content } } }, .{ .single = .from_percent(0.1) } },
+};
 var tracks_buf: [6]zafi.GridTemplateComponent = undefined;
 pub fn rstyle(r: std.Random) zafi.Style {
     const displays = [_]zafi.Display{ .flex, .grid, .block, .none, .flow_root };
@@ -63,6 +67,14 @@ pub fn rstyle(r: std.Random) zafi.Style {
     if (r.boolean()) {
         s.grid_template_columns = tracks_buf[0..r.uintLessThan(usize, 6)];
         s.grid_auto_flow = @fromBackingInt(@intCast(r.uintLessThan(u8, 4)));
+    }
+    s.grid_lanes_direction = @fromBackingInt(@intCast(r.uintLessThan(u8, 3)));
+    if (r.boolean()) s.fit_tolerance = if (r.boolean()) .infinite else .length(r.float(f32) * 20);
+    if (s.display == .grid_lanes) {
+        // Intrinsic auto-repeats are only valid here; row templates also turn the lanes sideways.
+        if (r.uintLessThan(u8, 3) == 0) s.grid_template_columns = &lanes_repeats[r.uintLessThan(usize, lanes_repeats.len)];
+        if (r.uintLessThan(u8, 3) == 0) s.grid_template_rows = &lanes_repeats[r.uintLessThan(usize, lanes_repeats.len)];
+        if (r.boolean()) s.gap = .{ .width = rlp(r), .height = rlp(r) };
     }
     s.grid_row = .{ .start = if (r.boolean()) .auto else .{ .line = @as(i16, @intCast(r.uintLessThan(u8, 9))) - 4 }, .end = if (r.boolean()) .{ .span = r.uintLessThan(u16, 70) } else .auto };
     s.grid_column = .{ .start = .auto, .end = if (r.boolean()) .{ .span = r.uintLessThan(u16, 5) } else .{ .line = -1 } };

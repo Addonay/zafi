@@ -367,7 +367,21 @@ pub const ScrollableOverflow = struct {
     }
 };
 
-pub const DetailedLayoutInfo = union(enum) { none, grid: *const anyopaque };
+/// Detailed output of the grid algorithms: a pointer to a
+/// `compute.grid.DetailedGridInfo` (`grid`) or `compute.grid.DetailedGridLanesInfo`
+/// (`grid_lanes`), owned by the tree.
+pub const DetailedLayoutInfo = union(enum) {
+    none,
+    grid: *const anyopaque,
+    grid_lanes: *const anyopaque,
+
+    pub fn pointer(self: DetailedLayoutInfo) ?*const anyopaque {
+        return switch (self) {
+            .none => null,
+            inline else => |info| info,
+        };
+    }
+};
 
 test "collapsible margins follow positive plus most negative" {
     const testing = @import("std").testing;

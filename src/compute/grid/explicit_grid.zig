@@ -48,11 +48,18 @@ fn track_definite_value(sizing_function: grid.TrackSizingFunction, parent_size: 
 }
 
 /// Compute the number of rows and columns in the explicit grid
+///
+/// The tracks of an auto-repeat may only be intrinsically sized if
+/// `intrinsic_auto_repeat_track_sizes` is given
+/// (<https://drafts.csswg.org/css-grid-3/#intrinsic-auto-repeat>). It gives the size of
+/// each such track, indexed by the track's position within the repeat, and is only read if
+/// `auto_fit_container_size` is known.
 pub fn compute_explicit_grid_size_in_axis(
     item_style: anytype,
     auto_fit_container_size: ?f32,
     auto_fit_strategy: AutoRepeatStrategy,
     axis: geometry.AbsoluteAxis,
+    intrinsic_auto_repeat_track_sizes: ?[]const f32,
 ) ExplicitGridSize {
     const template: []const grid.GridTemplateComponent = if (axis == .horizontal) item_style.get(.grid_template_columns) else item_style.get(.grid_template_rows);
 
@@ -90,8 +97,11 @@ pub fn compute_explicit_grid_size_in_axis(
                 if (!sizing_function.has_fixed_component()) all_track_defs_have_fixed_component = false;
             },
             .repeat => |repeat| {
+                const may_be_intrinsic = intrinsic_auto_repeat_track_sizes != null and repeat.count != .count;
                 for (repeat.tracks) |sizing_function| {
-                    if (!sizing_function.has_fixed_component()) all_track_defs_have_fixed_component = false;
+                    if (sizing_function.has_fixed_component()) continue;
+                    if (may_be_intrinsic and sizing_function.min.is_intrinsic() and sizing_function.max.is_intrinsic()) continue;
+                    all_track_defs_have_fixed_component = false;
                 }
             },
         }
@@ -149,8 +159,11 @@ pub fn compute_explicit_grid_size_in_axis(
 
         // Compute the amount of space that a single repetition of the repeated track list takes
         var per_repetition_track_used_space: f32 = 0;
-        for (repetition_definition.tracks) |sizing_function| {
-            per_repetition_track_used_space += track_definite_value(sizing_function, parent_size);
+        for (repetition_definition.tracks, 0..) |sizing_function, index| {
+            per_repetition_track_used_space += if (intrinsic_auto_repeat_track_sizes != null and !sizing_function.has_fixed_component())
+                intrinsic_auto_repeat_track_sizes.?[index]
+            else
+                track_definite_value(sizing_function, parent_size);
         }
 
         // We special case the first repetition because the number of gaps in the first
@@ -357,11 +370,11 @@ test "explicit grid auto-fill repetitions respect gaps" {
         .gap = .{ .width = .length(20), .height = .length(20) },
     };
     // width 140: 2 tracks + 1 gap (Rust `explicit_grid_sizing_auto_fill_gap`)
-    const horizontal = compute_explicit_grid_size_in_axis(&item_style, 140, .max_repetitions_that_do_not_overflow, .horizontal);
+    const horizontal = compute_explicit_grid_size_in_axis(&item_style, 140, .max_repetitions_that_do_not_overflow, .horizontal, null);
     try testing.expectEqual(@as(u16, 2), horizontal.track_count);
     try testing.expectEqual(@as(u16, 2), horizontal.auto_repetitions);
     // height 100: 3 tracks + 2 gaps
-    const vertical = compute_explicit_grid_size_in_axis(&item_style, 100, .max_repetitions_that_do_not_overflow, .vertical);
+    const vertical = compute_explicit_grid_size_in_axis(&item_style, 100, .max_repetitions_that_do_not_overflow, .vertical, null);
     try testing.expectEqual(@as(u16, 3), vertical.track_count);
     try testing.expectEqual(@as(u16, 3), vertical.auto_repetitions);
 }
@@ -373,6 +386,56 @@ test "invalid templates with zero-track repetitions are ignored" {
         .tracks = &[_]grid.TrackSizingFunction{},
     } }};
     const item_style = style.Style{ .display = .grid, .grid_template_columns = &columns };
-    const horizontal = compute_explicit_grid_size_in_axis(&item_style, 200, .max_repetitions_that_do_not_overflow, .horizontal);
+    const horizontal = compute_explicit_grid_size_in_axis(&item_style, 200, .max_repetitions_that_do_not_overflow, .horizontal, null);
     try testing.expectEqual(@as(u16, 0), horizontal.track_count);
+}
+
+/// The explicit column counts of a 300px wide container with 10px gaps.
+fn testIntrinsicAutoRepeat(columns: []const grid.GridTemplateComponent, sizes: ?[]const f32) ExplicitGridSize {
+    const item_style = style.Style{
+        .display = .grid,
+        .grid_template_columns = columns,
+        .gap = .{ .width = .length(10), .height = .length(10) },
+    };
+    return compute_explicit_grid_size_in_axis(&item_style, 300, .max_repetitions_that_do_not_overflow, .horizontal, sizes);
+}
+
+test "intrinsic auto-repeat sizing" {
+    const T = grid.TrackSizingFunction;
+    const C = grid.GridTemplateComponent;
+    const auto_track: T = .auto;
+    const minmax = struct {
+        fn f(min: grid.MinTrackSizingFunction, max: grid.MaxTrackSizingFunction) T {
+            return T.from_min_max(min, max);
+        }
+    }.f;
+    const counts = struct {
+        fn check(reps: u16, tracks: u16, actual: ExplicitGridSize) !void {
+            try std.testing.expectEqual(ExplicitGridSize{ .auto_repetitions = reps, .track_count = tracks }, actual);
+        }
+    }.check;
+    const sizes = [_]f32{52};
+
+    // 300px fits five 52px tracks with 10px gaps
+    try counts(5, 5, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fill, .tracks = &.{auto_track} } }}, &sizes));
+    try counts(5, 5, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fit, .tracks = &.{minmax(.min_content, .min_content)} } }}, &sizes));
+    try counts(5, 5, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fill, .tracks = &.{minmax(.min_content, .max_content)} } }}, &sizes));
+    try counts(5, 5, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fill, .tracks = &.{T.fit_content(.length(80))} } }}, &sizes));
+
+    // Fixed tracks keep their own size: 20 + 2 * (30 + 60 + 40) + 5 gaps overflows, one repetition fewer fits
+    try counts(1, 4, testIntrinsicAutoRepeat(&[_]C{
+        .{ .single = T.from_length(20) },
+        .{ .repeat = .{ .count = .auto_fill, .tracks = &.{ auto_track, T.from_length(60), minmax(.max_content, .max_content) } } },
+    }, &.{ 30, 0, 40 }));
+    // A track with a fixed component is sized by that component
+    try counts(5, 5, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fill, .tracks = &.{minmax(.length(52), .auto)} } }}, &.{100}));
+
+    // Not enabled, flexible within the repeat, or intrinsic/flexible outside of it: invalid
+    try counts(0, 0, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fill, .tracks = &.{auto_track} } }}, null));
+    try counts(0, 0, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fill, .tracks = &.{T.from_fr(1)} } }}, &sizes));
+    try counts(0, 0, testIntrinsicAutoRepeat(&[_]C{.{ .repeat = .{ .count = .auto_fill, .tracks = &.{minmax(.auto, .fr(1))} } }}, &sizes));
+    const auto_repeat = C{ .repeat = .{ .count = .auto_fill, .tracks = &.{auto_track} } };
+    try counts(0, 0, testIntrinsicAutoRepeat(&[_]C{ auto_repeat, .{ .single = auto_track } }, &sizes));
+    try counts(0, 0, testIntrinsicAutoRepeat(&[_]C{ .{ .single = T.from_fr(1) }, auto_repeat }, &sizes));
+    try counts(0, 0, testIntrinsicAutoRepeat(&[_]C{ auto_repeat, .{ .repeat = .{ .count = .{ .count = 2 }, .tracks = &.{auto_track} } } }, &sizes));
 }

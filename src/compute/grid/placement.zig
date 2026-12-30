@@ -365,7 +365,7 @@ inline fn record_grid_placement(
     items: *std.ArrayList(GridItem),
     allocator: std.mem.Allocator,
     node: NodeId,
-    source_order: u16,
+    source_order: u32,
     item_style: anytype,
     parent_align_items: style.alignment.AlignItems,
     parent_justify_items: style.alignment.AlignItems,

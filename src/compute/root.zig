@@ -131,7 +131,8 @@ pub fn compute_child_layout_with_block_ctx(comptime Tree: type, tree_ref: *Tree,
     // Detailed algorithm output describes the node's *completed* layout. A full
     // pass which does not produce a grid result must drop any previous grid
     // detail rather than leave consumers reading obsolete track data.
-    if (input.run_mode == .perform_layout and node_style.get(.display) != .grid) {
+    const display = node_style.get(.display);
+    if (input.run_mode == .perform_layout and display != .grid and display != .grid_lanes) {
         try TreeApi.clear_detailed_layout_info(tree_ref, node_id);
     }
 
@@ -146,6 +147,7 @@ pub fn compute_child_layout_with_block_ctx(comptime Tree: type, tree_ref: *Tree,
     var output = switch (node_style.get(.display)) {
         .flex => flexbox.compute_flexbox_layout(Tree, tree_ref, node_id, input),
         .grid => grid.compute_grid_layout(Tree, tree_ref, node_id, input),
+        .grid_lanes => grid.compute_grid_lanes_layout(Tree, tree_ref, node_id, input),
         // `flow_root` establishes its own formatting context, so it never inherits one.
         .block => block.compute_block_layout(Tree, tree_ref, node_id, input, block_ctx),
         .flow_root => block.compute_block_layout(Tree, tree_ref, node_id, input, null),

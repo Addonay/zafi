@@ -61,7 +61,7 @@ pub const TrackRange = struct { start: usize, end: usize };
 /// iterations when interleaving out-of-flow candidates in document order.
 pub const InFlowChild = struct {
     node: NodeId,
-    source_order: u16,
+    source_order: u32,
 };
 
 /// The known_dimensions computed for a grid item for a given grid area size.
@@ -76,7 +76,7 @@ pub const GridItem = struct {
 
     /// The order of the item in the children array. Track sizing sorts items;
     /// this field allows sorting back to original order for final positioning.
-    source_order: u16,
+    source_order: u32,
 
     /// The item's definite row-start and row-end in origin-zero coordinates
     row: geometry.Line(OriginZeroLine),
@@ -168,7 +168,7 @@ pub const GridItem = struct {
         item_style: anytype,
         parent_align_items: style.alignment.AlignItems,
         parent_justify_items: style.alignment.AlignItems,
-        source_order: u16,
+        source_order: u32,
     ) void {
         const size_val = item_style.get(.size);
         const min_val = item_style.get(.min_size);
@@ -235,7 +235,7 @@ pub const GridItem = struct {
         item_style: anytype,
         parent_align_items: style.alignment.AlignItems,
         parent_justify_items: style.alignment.AlignItems,
-        source_order: u16) GridItem {
+        source_order: u32) GridItem {
         var result: GridItem = undefined;
         result.initInPlace(node, col_span, row_span, item_style, parent_align_items, parent_justify_items, source_order);
         return result;
@@ -661,43 +661,8 @@ pub const GridItem = struct {
         grid_area_size_value: geometry.Size(?f32),
         inner_node_size: geometry.Size(?f32),
         comptime calc: bool) f32 {
-        const padding = resolve_rect_length_percentage_or_zero(self.padding, grid_area_size_value.width, calc);
-        const border = resolve_rect_length_percentage_or_zero(self.border, grid_area_size_value.width, calc);
-        const padding_border_size = padding.add(border).sum_axes();
-        const box_sizing_adjustment = if (self.box_sizing == .content_box) padding_border_size else geometry.F32Size{ .width = 0, .height = 0 };
-        const resolved_size = maybe_add_size(
-            geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_dimension_size(self.size, grid_area_size_value, calc), self.aspect_ratio),
-            box_sizing_adjustment);
-
-        // A definite preferred size is the minimum contribution, clamped by the
-        // item's min/max sizes (Taffy 9fb6fc2). A replaced element's percentage
-        // max size resolves against zero when the basis is indefinite (0daade2).
-        if (resolved_size.get(axis)) |size| {
-            const min_style = self.min_size.get(axis);
-            const max_style = self.max_size.get(axis);
-            if (min_style.is_auto() and max_style.is_auto()) return size;
-            const basis = grid_area_size_value.get(axis);
-            const max_size_basis: ?f32 = if (self.is_replaced) (basis orelse 0) else basis;
-            const adjustment = box_sizing_adjustment.get(axis);
-            const min_value = math.option_maybe_add(resolve_lpa(min_style, basis, calc), adjustment);
-            const max_value = math.option_maybe_add(resolve_lpa(max_style, max_size_basis, calc), adjustment);
-            return math.f32_maybe_clamp(size, min_value, max_value);
-        }
-
-        // A sizing-keyword preferred size (other than stretch) contributes its
-        // min-content contribution (c8b7261).
-        const size_style = self.size.get(axis);
-        if (size_style.is_sizing_keyword() and !size_style.is_stretch()) {
-            return self.min_content_contribution_cached(Tree, axis, tree_ref, grid_area_size_value, grid_area_size_value);
-        }
-
-        // Cyclic percentage minimum sizes resolve against zero (4142c9d).
-        const zero_basis_area = geometry.Size(?f32){ .width = grid_area_size_value.width orelse 0, .height = grid_area_size_value.height orelse 0 };
-        const resolved_min = maybe_add_size(
-            geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_lpa_size(self.min_size, zero_basis_area, calc), self.aspect_ratio),
-            box_sizing_adjustment);
-        if (resolved_min.get(axis)) |value| return value;
-        if (self.overflow.get(axis).maybe_into_automatic_min_size()) |value| return value;
+        const padding_border = self.padding_border_size_with(grid_area_size_value, calc);
+        if (self.explicit_minimum_contribution_with(Tree, tree_ref, axis, grid_area_size_value, padding_border, calc)) |value| return value;
 
         // Automatic minimum size. See https://www.w3.org/TR/css-grid-1/#min-size-auto
         const item_range = self.track_range_excluding_lines(axis);
@@ -734,7 +699,73 @@ pub const GridItem = struct {
         // the item's margins but floored at its padding + border (654d6d7).
         const limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis));
         const margins = self.margins_axis_sums_with(grid_area_size_value.width, calc);
-        return math.f32_maybe_min(minimum, if (limit) |l| @max(l - margins.get(axis), padding_border_size.get(axis)) else null);
+        return math.f32_maybe_min(minimum, if (limit) |l| @max(l - margins.get(axis), padding_border.get(axis)) else null);
+    }
+
+    /// The item's padding + border sums in both axes, resolved against the grid area.
+    pub inline fn padding_border_sums(self: *const GridItem, grid_area_size_value: geometry.Size(?f32)) geometry.F32Size {
+        return self.padding_border_size_with(grid_area_size_value, true);
+    }
+
+    inline fn padding_border_size_with(self: *const GridItem, grid_area_size_value: geometry.Size(?f32), comptime calc: bool) geometry.F32Size {
+        const padding = resolve_rect_length_percentage_or_zero(self.padding, grid_area_size_value.width, calc);
+        const border = resolve_rect_length_percentage_or_zero(self.border, grid_area_size_value.width, calc);
+        return padding.add(border).sum_axes();
+    }
+
+    /// The part of the item's minimum contribution that does not depend on the
+    /// tracks it spans: its preferred size if definite, else its minimum size if
+    /// definite, else zero for scroll containers. Null means the automatic
+    /// minimum size applies.
+    pub fn explicit_minimum_contribution(self: *GridItem, comptime Tree: type,
+        tree_ref: *Tree,
+        axis: geometry.AbstractAxis,
+        grid_area_size_value: geometry.Size(?f32),
+        padding_border: geometry.F32Size) ?f32 {
+        if (self.fixed_border_box_size) return self.size.get(axis).value.value();
+        return self.explicit_minimum_contribution_with(Tree, tree_ref, axis, grid_area_size_value, padding_border, true);
+    }
+
+    inline fn explicit_minimum_contribution_with(self: *GridItem, comptime Tree: type,
+        tree_ref: *Tree,
+        axis: geometry.AbstractAxis,
+        grid_area_size_value: geometry.Size(?f32),
+        padding_border_size_value: geometry.F32Size,
+        comptime calc: bool) ?f32 {
+        const box_sizing_adjustment = if (self.box_sizing == .content_box) padding_border_size_value else geometry.F32Size{ .width = 0, .height = 0 };
+        const resolved_size = maybe_add_size(
+            geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_dimension_size(self.size, grid_area_size_value, calc), self.aspect_ratio),
+            box_sizing_adjustment);
+
+        // A definite preferred size is the minimum contribution, clamped by the
+        // item's min/max sizes (Taffy 9fb6fc2). A replaced element's percentage
+        // max size resolves against zero when the basis is indefinite (0daade2).
+        if (resolved_size.get(axis)) |size| {
+            const min_style = self.min_size.get(axis);
+            const max_style = self.max_size.get(axis);
+            if (min_style.is_auto() and max_style.is_auto()) return size;
+            const basis = grid_area_size_value.get(axis);
+            const max_size_basis: ?f32 = if (self.is_replaced) (basis orelse 0) else basis;
+            const adjustment = box_sizing_adjustment.get(axis);
+            const min_value = math.option_maybe_add(resolve_lpa(min_style, basis, calc), adjustment);
+            const max_value = math.option_maybe_add(resolve_lpa(max_style, max_size_basis, calc), adjustment);
+            return math.f32_maybe_clamp(size, min_value, max_value);
+        }
+
+        // A sizing-keyword preferred size (other than stretch) contributes its
+        // min-content contribution (c8b7261).
+        const size_style = self.size.get(axis);
+        if (size_style.is_sizing_keyword() and !size_style.is_stretch()) {
+            return self.min_content_contribution_cached(Tree, axis, tree_ref, grid_area_size_value, grid_area_size_value);
+        }
+
+        // Cyclic percentage minimum sizes resolve against zero (4142c9d).
+        const zero_basis_area = geometry.Size(?f32){ .width = grid_area_size_value.width orelse 0, .height = grid_area_size_value.height orelse 0 };
+        const resolved_min = maybe_add_size(
+            geometry.optional_f32_size_maybe_apply_aspect_ratio(resolve_lpa_size(self.min_size, zero_basis_area, calc), self.aspect_ratio),
+            box_sizing_adjustment);
+        if (resolved_min.get(axis)) |value| return value;
+        return self.overflow.get(axis).maybe_into_automatic_min_size();
     }
 
     /// Retrieve the item's minimum contribution from the cache or compute it

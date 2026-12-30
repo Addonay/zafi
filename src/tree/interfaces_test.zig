@@ -282,7 +282,7 @@ const UiTree = CustomTreeOf(UiStyle);
 ///   * everything else (`flex_shrink`, `flex_direction`, `box_sizing`, ...) is
 ///     simply absent and reads as zafi's default.
 const UiStyle = struct {
-    kind: enum { flex, grid, block } = .flex,
+    kind: enum { flex, grid, grid_lanes, block } = .flex,
     /// left, right, top, bottom, in pixels.
     pad: [4]f32 = .{ 0, 0, 0, 0 },
 
@@ -305,6 +305,7 @@ const UiStyle = struct {
         return switch (self.kind) {
             .flex => .flex,
             .grid => .grid,
+            .grid_lanes => .grid_lanes,
             .block => .block,
         };
     }
@@ -330,6 +331,7 @@ const UiStyle = struct {
             .kind = switch (s.display) {
                 .flex => .flex,
                 .grid => .grid,
+                .grid_lanes => .grid_lanes,
                 .block => .block,
                 else => unreachable,
             },
@@ -469,6 +471,33 @@ fn buildGrid(host: Host) HostError!Built {
     return .{ .root = root, .ids = .{ a, b, c, root, undefined }, .count = 4 };
 }
 
+/// Grid lanes: the grid's tracks and line names with a spanning, a named and an
+/// absolutely positioned item, so placement, dense packing and the recorded
+/// detail (which resolves the absolute child's area) all run.
+fn buildLanes(host: Host) HostError!Built {
+    const wide = try host.leaf(.{ .size = .{ .width = .auto, .height = .length(30) }, .grid_column = .{ .start = .auto, .end = .{ .span = 2 } } });
+    const small = try host.leaf(.{ .size = .{ .width = .auto, .height = .length(12) } });
+    const line_named = try host.leaf(.{
+        .size = .{ .width = .auto, .height = .length(20) },
+        .grid_column = .{ .start = Grid.GridPlacement.from_named_line("body", -1), .end = .auto },
+    });
+    const abs = try host.leaf(.{
+        .position = .absolute,
+        .inset = .{ .left = .length(5), .top = .length(5), .right = .length(5), .bottom = .length(5) },
+        .grid_column = .{ .start = .{ .line = 2 }, .end = .{ .line = 3 } },
+    });
+    const root = try host.leaf(.{
+        .display = .grid_lanes,
+        .size = .{ .width = .length(300), .height = .auto },
+        .grid_template_columns = &flex_columns,
+        .grid_template_column_names = &grid_column_names,
+        .grid_auto_flow = .row_dense,
+        .gap = .{ .width = .length(4), .height = .length(6) },
+    });
+    try host.children(root, &.{ small, wide, line_named, abs });
+    return .{ .root = root, .ids = .{ small, wide, line_named, abs, root }, .count = 5 };
+}
+
 /// Block: nested blocks with collapsing margins, plus an `absolute` child
 /// pinned to the padding box so out-of-flow hoisting and the final positioning
 /// pass also run against the custom host.
@@ -516,7 +545,7 @@ fn buildBlock(host: Host) HostError!Built {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "custom LayoutTree host lays out flex, grid and block identically to Tree" {
+test "custom LayoutTree host lays out flex, grid, grid lanes and block identically to Tree" {
     var port = tree.Tree.init(testing.allocator);
     defer port.deinit();
     var custom = CustomTree.init(testing.allocator);
@@ -535,6 +564,14 @@ test "custom LayoutTree host lays out flex, grid and block identically to Tree" 
         const a = try buildGrid(.{ .port = &port });
         const b = try buildGrid(.{ .custom = &custom });
         const space: geometry.Size(AvailableSpace) = .{ .width = .{ .definite = 300 }, .height = .{ .max_content = {} } };
+        try expectIdentical(&port, &custom, a, b, space);
+    }
+
+    // Grid lanes.
+    {
+        const a = try buildLanes(.{ .port = &port });
+        const b = try buildLanes(.{ .custom = &custom });
+        const space: geometry.Size(AvailableSpace) = .{ .width = .{ .definite = 300 }, .height = .max_content };
         try expectIdentical(&port, &custom, a, b, space);
     }
 
@@ -604,6 +641,7 @@ test "a host-defined style type lays out identically to zafi.Style" {
     try expectIdentical(&port, &ui, try buildFlex(.{ .port = &port }), try buildFlex(.{ .ui = &ui }), flex_space);
     const grid_space: geometry.Size(AvailableSpace) = .{ .width = .{ .definite = 300 }, .height = .{ .max_content = {} } };
     try expectIdentical(&port, &ui, try buildGrid(.{ .port = &port }), try buildGrid(.{ .ui = &ui }), grid_space);
+    try expectIdentical(&port, &ui, try buildLanes(.{ .port = &port }), try buildLanes(.{ .ui = &ui }), grid_space);
     const block_space: geometry.Size(AvailableSpace) = .{ .width = .{ .definite = 300 }, .height = .{ .definite = 200 } };
     try expectIdentical(&port, &ui, try buildBlock(.{ .port = &port }), try buildBlock(.{ .ui = &ui }), block_space);
 }
