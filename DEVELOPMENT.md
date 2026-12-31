@@ -36,6 +36,7 @@ From the repository root:
 ```sh
 zig build test
 zig build test -Dserde=true
+zig build test -Dtarget=x86-linux   # 32-bit pointers, as on WebAssembly
 ```
 
 From `tools/` (needs `.references/taffy`; run `tools/fetch-reference.sh`):

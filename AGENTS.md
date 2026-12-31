@@ -59,6 +59,7 @@ for the Taffy pin.
 | #29–#33 | Taffy 0.16 block/float layout (0.4.2), v0.16.1 definiteness fixes, performance pass, example ports. Released as **0.5.0** / **0.5.1**. |
 | #34 | 0.6.0: Taffy `6552ae5` (v0.17.0 plus 3): grid lanes, float, flex, leaf aspect-ratio and calc fixes, stricter grid parsing; new hand-written tests; grid lanes and zafi-only benchmarks. |
 | 0.6.1 | Fix: floats lost on incremental relayout; fix: scratch stack mistook an adjacent chunk's end for its top. |
+| 0.6.2 | Fix: did not compile for 32-bit targets such as wasm32 (`calc_value` cast a `u64` to a pointer). `zig build test -Dtarget=x86-linux` is a release gate now. |
 
 ## Getting a fresh checkout running
 
