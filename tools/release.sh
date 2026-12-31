@@ -26,6 +26,7 @@ fi
 
 zig build test
 zig build test -Dserde=true
+zig build test -Dtarget=x86-linux # 32-bit pointers, as on WebAssembly
 zig build examples
 
 rev=$(git rev-parse --short HEAD)
