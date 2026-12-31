@@ -177,7 +177,7 @@ pub const CompactLength = struct {
     }
     pub fn calc_value(self: CompactLength) ?*const anyopaque {
         if (!self.has_calc()) return null;
-        return @ptrFromInt(self.bits & payload_mask);
+        return @ptrFromInt(@as(usize, @intCast(self.bits & payload_mask)));
     }
     /// Taffy's `MaybeResolve<Option<f32>>`: a length resolves as-is; a percentage
     /// or `calc()` needs a definite basis; anything else is indefinite.

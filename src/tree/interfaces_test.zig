@@ -120,11 +120,11 @@ fn CustomTreeOf(comptime NodeStyle: type) type {
     }
 
     fn at(self: *ThisTree, id: NodeId) *ThisNode {
-        return self.nodes.items[id];
+        return self.nodes.items[@intCast(id)];
     }
 
     fn atConst(self: *const ThisTree, id: NodeId) *const ThisNode {
-        return self.nodes.items[id];
+        return self.nodes.items[@intCast(id)];
     }
 
     // -- LayoutTree ------------------------------------------------------
